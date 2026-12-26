@@ -60,6 +60,7 @@ pub fn generate(
     ids: &[usize],
     tokens: &Tokens,
     randoms: &[f64],
+    output_vocab: usize,
 ) -> Result<Vec<usize>> {
     validate_generation(model, ids, tokens)?;
     if tokens.temperature.is_some() && randoms.len() < tokens.count {
@@ -76,15 +77,19 @@ pub fn generate(
     let mut logits = model.logits(ids)?;
     let mut generated = Vec::with_capacity(tokens.count.min(1024));
     for step in 0..tokens.count {
+        // Padded output rows have no token in the checkpoint's tokenizer.
+        let scores = logits
+            .get(..output_vocab)
+            .context("output vocabulary exceeds logits")?;
         let best = match tokens.temperature {
             Some(temperature) => {
                 let random = randoms
                     .get(step)
                     .copied()
                     .with_context(|| format!("missing random number {} for sampling", step + 1))?;
-                sample_token(&logits, temperature, tokens.top_p, random)?
+                sample_token(scores, temperature, tokens.top_p, random)?
             }
-            None => argmax(&logits)?,
+            None => argmax(scores)?,
         };
         generated.push(best);
         if step + 1 == tokens.count {
@@ -140,10 +145,28 @@ mod tests {
     }
 
     #[test]
+    fn padded_rows_are_excluded_before_selection_at_every_step() {
+        let mut model = stub(vec![0.0, 1.0, 100.0]);
+        let mut tokens = parse_tokens(r#"{"count": 2}"#).unwrap();
+        assert_eq!(generate(&mut model, &[0], &tokens, &[], 3).unwrap(), [2, 2]);
+        assert_eq!(generate(&mut model, &[0], &tokens, &[], 2).unwrap(), [1, 1]);
+        tokens.temperature = Some(1.0);
+        assert_eq!(
+            generate(&mut model, &[0], &tokens, &[0.0, 0.9], 2).unwrap(),
+            [1, 0]
+        );
+        tokens.top_p = 0.5;
+        assert_eq!(
+            generate(&mut model, &[0], &tokens, &[0.0, 0.9], 2).unwrap(),
+            [1, 1]
+        );
+    }
+
+    #[test]
     fn generate_advances_positions_after_the_prompt() {
         let mut model = stub(vec![0.0, 0.9, 0.1]);
         let tokens = parse_tokens(r#"{"count": 3}"#).unwrap();
-        let generated = generate(&mut model, &[0, 1], &tokens, &[]).unwrap();
+        let generated = generate(&mut model, &[0, 1], &tokens, &[], 3).unwrap();
         assert_eq!(generated, vec![1, 1, 1]);
         assert_eq!(model.positions_seen, vec![2, 3]);
     }
@@ -152,7 +175,7 @@ mod tests {
     fn generate_samples_with_temperature() {
         let mut model = stub(vec![0.0, 0.0, 0.0]);
         let tokens = parse_tokens(r#"{"count": 2, "temperature": 1.0, "top_p": 1.0}"#).unwrap();
-        let generated = generate(&mut model, &[0], &tokens, &[0.1, 0.4]).unwrap();
+        let generated = generate(&mut model, &[0], &tokens, &[0.1, 0.4], 3).unwrap();
         assert_eq!(generated, vec![0, 1]);
     }
 
@@ -160,7 +183,7 @@ mod tests {
     fn generate_rejects_short_randoms_for_sampling() {
         let mut model = stub(vec![0.0, 0.0, 0.0]);
         let tokens = parse_tokens(r#"{"count": 2, "temperature": 1.0, "top_p": 1.0}"#).unwrap();
-        let error = generate(&mut model, &[0], &tokens, &[0.5])
+        let error = generate(&mut model, &[0], &tokens, &[0.5], 3)
             .unwrap_err()
             .to_string();
         assert!(
@@ -178,7 +201,7 @@ mod tests {
             temperature: None,
             top_p: 1.0,
         };
-        let error = generate(&mut model, &[0, 1], &tokens, &[])
+        let error = generate(&mut model, &[0, 1], &tokens, &[], 3)
             .unwrap_err()
             .to_string();
         assert!(error.contains("generation request is too large"), "{error}");
@@ -189,7 +212,7 @@ mod tests {
     fn generate_zero_tokens_returns_empty_without_running() {
         let mut model = stub(vec![0.0, 0.0, 0.0]);
         let tokens = parse_tokens(r#"{"count": 0}"#).unwrap();
-        let generated = generate(&mut model, &[0, 1], &tokens, &[]).unwrap();
+        let generated = generate(&mut model, &[0, 1], &tokens, &[], 3).unwrap();
         assert!(generated.is_empty());
         assert!(model.positions_seen.is_empty());
     }
@@ -198,7 +221,7 @@ mod tests {
     fn generate_rejects_prompts_past_position_limit() {
         let mut model = stub(vec![0.0, 0.0, 0.0]);
         let tokens = parse_tokens(r#"{"count": 8}"#).unwrap();
-        let error = generate(&mut model, &[0, 1], &tokens, &[0.0; 8])
+        let error = generate(&mut model, &[0, 1], &tokens, &[0.0; 8], 3)
             .unwrap_err()
             .to_string();
         assert!(error.contains("needs 9 positions"), "{error}");
@@ -209,7 +232,7 @@ mod tests {
     fn generate_rejects_empty_prompt() {
         let mut model = stub(vec![0.0, 0.0, 0.0]);
         let tokens = parse_tokens(r#"{"count": 1}"#).unwrap();
-        let error = generate(&mut model, &[], &tokens, &[0.0])
+        let error = generate(&mut model, &[], &tokens, &[0.0], 3)
             .unwrap_err()
             .to_string();
         assert!(error.contains("at least one token"), "{error}");
@@ -219,7 +242,7 @@ mod tests {
     fn generate_rejects_non_finite_model_logits() {
         let mut model = stub(vec![0.0, f32::NAN, 1.0]);
         let tokens = parse_tokens(r#"{"count": 1}"#).unwrap();
-        let error = generate(&mut model, &[0], &tokens, &[])
+        let error = generate(&mut model, &[0], &tokens, &[], 3)
             .unwrap_err()
             .to_string();
         assert!(
@@ -232,7 +255,7 @@ mod tests {
     fn generate_rejects_token_ids_outside_the_vocabulary() {
         let mut model = stub(vec![0.0, 0.0, 0.0]);
         let tokens = parse_tokens(r#"{"count": 1}"#).unwrap();
-        let error = generate(&mut model, &[0, 5], &tokens, &[0.0])
+        let error = generate(&mut model, &[0, 5], &tokens, &[0.0], 3)
             .unwrap_err()
             .to_string();
         assert!(

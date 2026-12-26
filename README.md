@@ -4,40 +4,52 @@
 
 [![CI](https://github.com/ai21z/tinfer/actions/workflows/ci.yml/badge.svg)](https://github.com/ai21z/tinfer/actions/workflows/ci.yml)
 
-Tinfer runs GPT-2 and dense Llama and Qwen models on a CPU. The forward
-pass is written from scratch in Rust, without ML libraries.
+Tinfer runs GPT-2, dense Llama and dense Qwen models on your CPU.
+It computes the forward pass from scratch in Rust, without ML libraries.
 
-With a Hugging Face `safetensors` checkpoint and a prompt, you can generate
-tokens, score every possible next token or inspect the weights. Tinfer
-expects token IDs, so you'll need the model's tokenizer to work with text.
+GPT-2 and Qwen accept text prompts when the checkpoint includes a
+supported `tokenizer.json`. All models accept token IDs. You can also
+score every possible next token or inspect a `safetensors` file.
 
 ## Quick start
 
-The repository pins Rust 1.101.0 and includes two tiny models. You can
-try both without downloading a checkpoint.
+The repository pins Rust 1.101.0 and includes two tiny models. No
+checkpoint download is needed.
 
-From the repository root, generate four tokens with the GPT-2 sample.
+From the repository root, try the GPT-2 sample. It has random weights
+and a vocabulary of just 12 tokens.
+
+```sh
+cargo run --release -- encode sample/tokenizer.json 'ha ha!'
+# [1,2,3]
+cargo run --release -- generate-text sample 'ha ha!' sample/tokens.json
+# "hahaha."
+```
+
+Use the same prompt from `ids.json` to see the four generated IDs.
 
 ```sh
 cargo run --release -- generate sample/model.safetensors sample/config.json sample/ids.json sample/tokens.json
 # [1,1,1,4]
 ```
 
-Try the same prompt with the Qwen3 sample.
+The Qwen3 sample takes the same input IDs.
 
 ```sh
 cargo run --release -- generate sample/llama/model.safetensors sample/llama/config.json sample/llama/ids.json sample/llama/tokens.json
 # [2,4,4,4]
 ```
 
-Both samples read `[1, 2, 3]` from `ids.json` and print only the four new
-IDs. To generate more or fewer tokens, change `count` in the sample's
-`tokens.json`.
+Both generation commands print only the new tokens. Set the length with
+`count` in `tokens.json`. For arbitrary prompts, use a
+[pretrained checkpoint](docs/configuration.md#using-a-pretrained-checkpoint).
 
 ## Commands
 
 | Command | What it returns | Models |
 | --- | --- | --- |
+| `encode` / `decode` | Token IDs from text or text from IDs | GPT-2 and Qwen |
+| `generate-text` | New text as a JSON string | GPT-2 and Qwen |
 | `generate` | New token IDs | All supported models |
 | `bench` | Generation speed in tokens per second | All supported models |
 | `logits` | One next-token score per vocabulary entry | All supported models |
@@ -65,9 +77,9 @@ set a temperature and supply one random number per token on stdin.
 ## CPU performance
 
 On an AMD Ryzen 9 9900X, pretrained Qwen3-0.6B generated **50.66 tokens/second**
-with lossless BF16 packing. Packing used about 875 MiB more RAM and took
-longer to process the first prompt. For short requests, the default can
-finish sooner.
+with lossless BF16 packing. Packing used about 875 MiB more RAM and
+took longer to process the first prompt. The default can finish short
+requests sooner.
 
 | Qwen3-0.6B | Median tokens/second | First prompt |
 | --- | ---: | ---: |
@@ -76,7 +88,8 @@ finish sooner.
 
 Set `TINFER_PACK_BF16=1` on a supported AVX-512 CPU to try packing.
 The [benchmark guide](docs/benchmarks.md) shows how to compare thread
-counts on your CPU and lists memory use and earlier results.
+counts on your CPU. You can also [time the tokenizer](docs/benchmarks.md#tokenizer)
+without downloading model weights.
 
 ## Documentation
 

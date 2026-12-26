@@ -3,18 +3,18 @@
 ## Qwen3-0.6B on a Ryzen 9 9900X
 
 With four threads and BF16 packing, the release CLI generated
-**50.66 tokens/s** after processing the prompt. Packing takes time and
-extra RAM. Whether it saves you time depends on how many tokens you ask for.
+**50.66 tokens/s** after processing the prompt. Packing uses extra RAM
+and takes time up front. It paid off on the longer request.
 
 | Mode | Median tokens/s | Six-run range | Load | First prompt |
 | --- | ---: | ---: | ---: | ---: |
 | Default, two threads | 32.77 | 31.44–33.70 | 335 ms | 91 ms |
 | Packed, four threads | 50.66 | 49.02–51.82 | 326 ms | 536 ms |
 
-We timed each `generate` command once from launch to exit, including
-model loading. For 32 tokens, the default finished slightly sooner
-(1.56 s versus 1.59 s). For 128 tokens, packing cut the time from
-4.32 s to 3.64 s. Both modes generated the same IDs at each length.
+For 32 tokens, the default finished slightly sooner (1.56 s versus
+1.59 s). For 128 tokens, packing cut the time from 4.32 s to 3.64 s.
+Each `generate` command ran once, timed from launch to exit including
+model loading. Both modes generated the same IDs at each length.
 
 ### Hardware and method
 
@@ -34,8 +34,8 @@ worker setup and any packing. The CLI reports file loading separately.
 
 ### Thread counts and unsuccessful experiments
 
-We repeated the six trials at each thread count with packing enabled.
-Four threads came within one token/s of the best median.
+With packing enabled, six threads had the highest median. Four threads
+came within one token/s. Each thread count ran for six trials.
 
 | Threads | Median tokens/s | Range |
 | ---: | ---: | ---: |
@@ -54,10 +54,10 @@ Tinfer had to read at each step.
 
 ### Four-thread comparison with llama.cpp
 
-We used a separate benchmark program to test all three configurations
-in each of the six possible orders. Each configuration got one warm-up
-and used the same prompt and step count. Peak RAM is the highest working
-set Windows recorded for each process, including model loading.
+A separate benchmark ran the three configurations in all six possible
+orders. Each had one warm-up and used the same prompt and step count.
+Peak RAM is the highest working set Windows recorded for each process,
+including model loading.
 
 | Engine | Median tokens/s | Range | Peak RAM |
 | --- | ---: | ---: | ---: |
@@ -68,17 +68,17 @@ set Windows recorded for each process, including model loading.
 The comparison used [llama.cpp b13721](https://github.com/ggml-org/llama.cpp/releases/tag/b13721)
 for Windows x64, the Zen 4 CPU backend, zero GPU layers, a 512-token
 context, FP32 keys and values, and flash attention disabled. A small C++
-driver used `llama_decode` and greedy argmax. We verified all 310 active
+driver used `llama_decode` and greedy argmax. The comparison checked all 310 active
 tensors in the [BF16 GGUF](https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/tree/50968a4468ef4233ed78cd7c3de230dd1d61a56b)
 against the safetensors checkpoint. Qwen3 ties its output to the token
-embeddings. All engines generated the same 32 IDs. Tinfer's packed and
-unpacked logits also matched bit for bit at every step.
+embeddings. All three configurations generated the same 32 IDs.
+Tinfer's packed and unpacked logits also matched bit for bit at every step.
 
 These runs used short contexts on one desktop CPU with other programs
-running. When we alternated runs with the previous two-thread build,
-packed Tinfer's median was 49.78 tokens/s. Repeating the PowerShell
-example below gave 39.18 tokens/s with packing off and 48.61 with packing
-on. Expect some variation with system load.
+running. Results varied with system load. Packed Tinfer's median was
+49.78 tokens/s when alternating runs with the previous two-thread build.
+Repeating the PowerShell example below gave 39.18 tokens/s with packing
+off and 48.61 with packing on.
 
 ## Run it on another machine
 
@@ -209,3 +209,92 @@ loading, so those checkpoints can need roughly three times the payload size.
 
 See [Loading a checkpoint](architecture.md#loading-a-checkpoint) for the
 rules that determine when Tinfer keeps the file buffer.
+
+## Tokenizer
+
+You only need a full GPT-2 or Qwen `tokenizer.json` to time the tokenizer.
+Keep it outside the repository. The bundled samples cover too few
+characters for this benchmark. To use the same Qwen3 tokenizer, run
+
+```sh
+curl -fL -o /tmp/qwen3-tokenizer.json https://huggingface.co/Qwen/Qwen3-0.6B/resolve/c1899de289a04d12100db370d81485cdf75e47ca/tokenizer.json
+cargo run --release --locked --example bench_tokenizer -- /tmp/qwen3-tokenizer.json
+```
+
+In PowerShell, pass the path to your copy of the file.
+
+```powershell
+cargo run --release --locked --example bench_tokenizer -- 'C:\models\Qwen3-0.6B\tokenizer.json'
+```
+
+The [suite](../examples/bench_tokenizer.rs) first checks that decoding
+each input's IDs gives back the original text. It warms up each operation,
+then reports the median, minimum and maximum time per call in microseconds
+over 11 trials.
+
+The first row measures how long it takes to load and drop the tokenizer
+with the file cache warm. The remaining rows reuse the loaded tokenizer.
+`decode short` and `decode Rust` time the conversion from IDs to text.
+The other rows time encoding.
+
+The short prompts cover English, Greek, contractions and a special marker.
+Longer inputs include prose, multilingual text and `src/sampling.rs`.
+Two stress tests use long chunks. One uses a fixed sequence of random
+letters. The other repeats a single letter, which lets Tinfer reuse the
+same merge across a whole round.
+
+### Before and after
+
+On the Ryzen 9 9900X, a separate Rust release executable ran the original
+tokenizer, the revised version and Hugging Face `tokenizers` 0.22.2 on
+the same inputs. All three produced identical IDs and decoded text.
+
+Each run included one warm-up and 12 trials, twice in each of the six
+possible orders. Each cell gives the original time followed by the
+revised time. Both are medians of three run medians. All encoding
+measurements reuse a loaded tokenizer.
+
+| Operation | Qwen3-0.6B | GPT-2 |
+| --- | ---: | ---: |
+| Load and drop | 211.5 → 155.6 ms | 38.5 → 31.6 ms |
+| Hello world | 0.685 → 0.248 µs | 0.396 → 0.246 µs |
+| The capital of France is | 2.146 → 0.435 µs | 0.828 → 0.425 µs |
+| Greek prompt | 2.598 → 0.810 µs | 1.007 → 0.792 µs |
+| English prose | 1.154 → 0.313 ms | 0.378 → 0.404 ms |
+| Multilingual text | 1.277 → 0.367 ms | 0.388 → 0.320 ms |
+| Rust source | 1.341 → 0.496 ms | 0.454 → 0.408 ms |
+| 8,192 random letters | 48.689 → 0.655 ms | 38.615 → 0.492 ms |
+| 8,192 repeated letters | 625.7 → 12.6 µs | 117.0 → 12.3 µs |
+| Decode Rust source | 7.84 → 5.97 µs | 10.90 → 9.93 µs |
+
+The revised tokenizer cut the median time for all five short prompts.
+GPT-2 prose took about 7% longer overall, though the faster version
+varied from run to run. The largest gains came from long chunks with
+many distinct merges. On 8,192 random
+letters, Hugging Face's Rust `encode_fast` took 1.556 ms for Qwen3 and
+1.267 ms for GPT-2. Its output includes more metadata than Tinfer's IDs.
+
+For a single CLI call with a short prompt, loading the tokenizer still
+takes far longer than encoding the prompt. The model's tokens-per-second
+benchmark starts after prompt processing and excludes tokenization.
+
+### Added-token and decode checks
+
+A second comparison on the same CPU measured time per call before and
+after the added-token fixes and decoded text limit. Both versions ran
+in the same release executable, alternating which went first.
+
+Each run measured the median percentage drop in time across 32 pairs
+per case. The figures below are the medians of three runs.
+
+| Input | Qwen3-0.6B | GPT-2 |
+| --- | ---: | ---: |
+| Hello world | 14% | 18% |
+| The capital of France is | 16% | 20% |
+| we've got 4 | 4% | 8% |
+| Hello<\|endoftext\|> there | 10% | 17% |
+| Decode the short prompt | 33% | 33% |
+
+Load times varied between runs. On GPT-2, decoding the Rust source
+took 25% longer in one run and about 8% less time in each of the other
+two. All short encoding cases improved in all three runs.

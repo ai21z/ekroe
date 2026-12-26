@@ -2,8 +2,8 @@
 
 ## Local checks
 
-Use Rust 1.101.0 or newer. The repository's `rust-toolchain.toml` pins
-Rust 1.101.0 and includes `rustfmt` and `clippy`. CI tests 1.101.0 and
+Tinfer requires Rust 1.101.0 or newer. The repository's `rust-toolchain.toml`
+pins 1.101.0 and includes `rustfmt` and `clippy`. CI tests 1.101.0 and
 also runs on the latest stable release when the versions differ.
 
 ```sh
@@ -49,6 +49,44 @@ cargo run --release -- logits sample/llama/model.safetensors sample/llama/config
 For the generated IDs, see the [quick start](../README.md#quick-start).
 
 ## Reference checks
+
+### Tokenizers
+
+Tinfer matched Hugging Face `tokenizers` 0.22.2 exactly on 45 encoding
+and 9 decoding cases per checkpoint. Both implementations used the
+same `tokenizer.json` files for `openai-community/gpt2`, `Qwen/Qwen2.5-0.5B`
+and `Qwen/Qwen3-0.6B`. Both kept special tokens when decoding.
+
+The inputs included whitespace, decomposed accents, emoji, special
+tokens and multilingual text. Tinfer switches merge algorithms above
+32 bytes, so the checks included 31-, 32- and 33-byte chunks as well as
+uninterrupted runs of up to 8,192 bytes.
+
+Five more prompts per checkpoint contained special markers. Each ran
+twice, once with the defaults and once with `--literal-specials`. With
+the flag set, Tinfer matched Hugging Face with `encode_special_tokens = true`.
+Separate fixtures checked overlapping added tokens, NFC matching and
+ByteLevel decoding when a character spans several added tokens.
+
+The Qwen normalization tests cover two sequences that newer Unicode
+tables compose into single characters. They are U+105D2 followed by
+U+0307 and U+11384 followed by U+113BB. Composition changes the token
+IDs, so recheck both against the reference before upgrading the
+normalization dependency.
+
+On Qwen3-0.6B, a separate check used Hugging Face to encode the prompt
+and decode the output of Tinfer's ID-based `generate`. The eight-token
+continuations matched `generate-text` for two greedy prompts and one
+sampled Greek prompt using the same random numbers.
+
+Qwen3-0.6B has 151,936 output rows, but its tokenizer can decode only
+151,669 IDs. With the prompt "The capital of France is", temperature 2
+and random value 0.9737751895570158, ID-based generation selected
+padded ID 151680. Text generation skipped the padding and returned
+"CAD", matching an independent calculation over the decodable scores.
+The CLI test reproduces this case with 12 rows and an 11-token vocabulary.
+
+### Forward passes
 
 The maximum absolute difference between Tinfer and an independent NumPy
 implementation of the Llama/Qwen forward pass was about `2e-6` on the

@@ -2,26 +2,31 @@
 
 ## Using a pretrained checkpoint
 
-Keep the weights and matching `config.json` together outside the repository.
-For example, the GPT-2 weights take about 548 MB. These commands download
-both files to `/tmp/gpt2` in a Unix shell.
+Put the weights, `config.json` and `tokenizer.json` from one checkpoint
+in a directory outside the repository. The GPT-2 weights take about
+548 MB. To try GPT-2, run these commands from the repository root in a
+Unix shell.
 
 ```sh
-mkdir -p /tmp/gpt2 && cd /tmp/gpt2
-curl -L -o model.safetensors https://huggingface.co/openai-community/gpt2/resolve/main/model.safetensors
-curl -L -o config.json https://huggingface.co/openai-community/gpt2/resolve/main/config.json
+mkdir -p /tmp/gpt2
+for file in model.safetensors config.json tokenizer.json; do
+  curl -fL -o "/tmp/gpt2/$file" "https://huggingface.co/openai-community/gpt2/resolve/main/$file"
+done
+cargo run --release -- generate-text /tmp/gpt2 'The capital of France is' sample/tokens.json
 ```
 
-For Llama and Qwen, choose a dense checkpoint with a single `.safetensors`
-file. Use the tokenizer for that checkpoint to turn your prompt into a JSON
-array of integer IDs. Save the array as `ids.json` and choose the generation
-settings in `tokens.json`. The [bundled examples](../README.md#quick-start)
-show how to pass these files to Tinfer.
+For Llama and Qwen, choose a dense checkpoint with a single
+`model.safetensors` file. If you use Llama or a tokenizer Tinfer doesn't
+support, encode the prompt with the checkpoint's own tokenizer. Save the
+IDs as a JSON array in `ids.json` and run [`generate`](../README.md#quick-start).
 
 ## Command arguments
 
 | Command | Arguments | Output |
 | --- | --- | --- |
+| `encode` | `<tokenizer.json> <text> [--literal-specials]` | JSON array of token IDs |
+| `decode` | `<tokenizer.json> <ids.json>` | decoded JSON string |
+| `generate-text` | `<model-dir> <prompt> <tokens.json> [--literal-specials]` | generated text only, as a JSON string |
 | `inspect` | `<model.safetensors>` | name, dtype, shape, and first values of every tensor (non-finite values appear as `"NaN"`, `"+Inf"`, `"-Inf"`) |
 | `embed` | `<model.safetensors> <ids.json>` | embedding row per token ID |
 | `attn` | `<model.safetensors> <config.json> <layer> <input.json>` | one layer's attention output for the given rows |
@@ -38,6 +43,44 @@ Tinfer uses a buffered reader and checks each row against `n_embd` as it
 arrives. For non-finite inputs or outputs, the layer commands report the
 row and column. The `inspect` command labels non-finite values in the
 checkpoint so the result stays valid JSON.
+
+## Text prompts
+
+Quote the prompt to preserve spaces, including the one before Hello in
+this example. Both `encode` and `decode` need only the tokenizer file.
+
+```sh
+cargo run --release -- encode /tmp/gpt2/tokenizer.json ' Hello world' | tee /tmp/gpt2/ids.json
+# [18435,995]
+cargo run --release -- decode /tmp/gpt2/tokenizer.json /tmp/gpt2/ids.json
+# " Hello world"
+```
+
+`generate-text` reads `model.safetensors`, `config.json` and `tokenizer.json`
+from the directory you supply. It uses the same [generation settings](#generation-settings)
+and random numbers from stdin as `generate`. If the checkpoint has extra
+output rows, Tinfer skips any ID the tokenizer can't decode.
+
+Tinfer uses the prompt as written. If your model needs a chat template
+or a start token, include it in the prompt. Generation continues for
+`count` tokens even if the model emits an end token. If the last token
+ends partway through a UTF-8 character, the output ends with `�`.
+
+By default, `encode` and `generate-text` recognize special markers such as
+`<|endoftext|>` in the input. Append `--literal-specials` to treat those
+markers as ordinary text. The flag only affects added tokens marked
+`special: true` in the checkpoint. Decoding always keeps special tokens.
+
+`decode` and `generate-text` limit decoded text to 16 MiB by default.
+Set `TINFER_MAX_DECODE_BYTES` to a positive integer to change the limit.
+Tinfer counts UTF-8 bytes after replacing invalid sequences and before
+escaping the text for JSON. If the text exceeds the limit, the command
+fails without printing a partial result.
+
+Tinfer supports GPT-2 and Qwen byte-level BPE tokenizers with contiguous
+IDs starting at zero. Qwen normalizes ordinary text to Unicode NFC.
+Tinfer rejects duplicate symbols, conflicting IDs, unsupported splitting
+rules, padding and truncation.
 
 ## Benchmark settings
 

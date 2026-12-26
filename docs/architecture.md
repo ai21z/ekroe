@@ -19,6 +19,47 @@ Tinfer implements both forward passes in Rust. It uses `serde` and
 See [Configuration](configuration.md#how-tinfer-selects-a-model) for
 architecture detection, optional fields and output weight selection.
 
+## From text to IDs
+
+Tinfer reads the vocabulary and ranked byte-pair encoding (BPE) merges
+from `tokenizer.json`. It first matches added tokens marked
+`normalized: false` in the original text. Qwen then normalizes each
+unmatched span to NFC. GPT-2 leaves it unchanged. Both tokenizers then
+match tokens marked `normalized: true`. Each pass takes the earliest
+match and breaks ties by choosing the longest token.
+
+Qwen uses `unicode-normalization-alignments` 0.1.12 to match Hugging
+Face Tokenizers 0.22.2.
+
+Tinfer splits off leading ASCII words, contractions and digits directly.
+When it can't determine the next boundary, `fancy-regex` splits the rest
+of the text using the checkpoint's pattern.
+
+Each chunk starts with one ID per UTF-8 byte. Tinfer merges the adjacent
+pair with the highest priority in the merge list, breaking ties from
+left to right. The vocabulary supplies the new ID. Merges stop at chunk
+boundaries. For example, Qwen splits `11` into two digits before merging,
+while GPT-2 can encode it as one token.
+
+A single byte needs no merge. For two bytes, one lookup decides whether
+to merge the pair. For longer chunks up to 32 bytes, Tinfer scans a small
+array of ranks. Larger chunks use a priority queue ordered by rank and
+then position. After each merge, only the neighboring pairs need new ranks.
+Tinfer discards outdated entries as they reach the front of the queue.
+Repeated symbols can merge in rounds if no new pair takes priority.
+
+For vocabularies with at least 256 entries, a direct lookup table holds
+ranks for pairs of IDs below 256. It costs 512 KiB on a 64-bit machine.
+Other pairs use a hash map.
+
+The ByteLevel decoder maps each symbol in an added token back to a byte.
+If any symbol falls outside that alphabet, the decoder uses the original
+UTF-8 bytes for the whole token. It joins the bytes before converting them
+to text because a single character can span several IDs.
+
+The model and KV cache work with the same IDs whether they come from the
+tokenizer or `ids.json`.
+
 ## From prompt to logits
 
 `Model::logits` starts a sequence. It clears the per-layer key and value
@@ -65,6 +106,10 @@ requested token.
 
 Greedy decoding picks the token with the highest logit. Both greedy
 decoding and sampling put the lower token ID first when scores tie.
+
+Some checkpoints pad the output matrix with rows that have no matching
+token. To avoid selecting an ID it can't decode, `generate-text` considers
+only IDs in the tokenizer. `generate` keeps the full output vocabulary.
 
 For sampling, Tinfer computes `exp((logit - max_logit) / temperature)`
 in `f64` and sorts the weights from largest to smallest. It keeps the
@@ -127,6 +172,7 @@ Release builds use LTO, one codegen unit and `panic = "abort"`.
 ```
 src/
   main.rs       CLI parsing and command dispatch
+  tokenizer.rs  GPT-2 and Qwen byte-level BPE, added tokens, UTF-8 decoding
   config.rs     GPT-2 and Llama/Qwen config parsing, defaults, validation
   tensors.rs    safetensors parsing, Tensor storage, row access, inspect
   math.rs       dot, dot_rows, softmax_in_place, silu, linear [in, out], linear_transposed [out, in]

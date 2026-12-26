@@ -599,7 +599,8 @@ mod tests {
         };
         let mut model = Gpt2Model::new(config, tensors).unwrap();
         let tokens = parse_tokens(r#"{"count": 2}"#).unwrap();
-        let generated = crate::model::generate(&mut model, &[0], &tokens, &[]).unwrap();
+        let vocab = model.vocab_size();
+        let generated = crate::model::generate(&mut model, &[0], &tokens, &[], vocab).unwrap();
         assert_eq!(generated, vec![1, 1]);
     }
 

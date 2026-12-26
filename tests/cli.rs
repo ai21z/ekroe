@@ -82,6 +82,168 @@ fn temp_file(name: &str, contents: &str) -> String {
 }
 
 #[test]
+fn text_commands_match_sample_ids_and_return_only_the_continuation() {
+    for (dir, completion) in [("", "hahaha."), ("llama/", " ha...")] {
+        let path = |name| sample(&format!("{dir}{name}"));
+        let tokenizer = path("tokenizer.json");
+        let encoded = run(&["encode", &tokenizer, "ha ha!"]);
+        assert!(encoded.status.success(), "{}", stderr(&encoded));
+        assert_eq!(stdout(&encoded), "[1,2,3]");
+        let decoded = run(&["decode", &tokenizer, &path("ids.json")]);
+        assert!(decoded.status.success(), "{}", stderr(&decoded));
+        assert_eq!(stdout(&decoded), r#""ha ha!""#);
+        let generated = run(&[
+            "generate-text",
+            &sample(dir),
+            "ha ha!",
+            &path("tokens.json"),
+        ]);
+        assert!(generated.status.success(), "{}", stderr(&generated));
+        assert_eq!(
+            serde_json::from_slice::<String>(&generated.stdout).unwrap(),
+            completion
+        );
+    }
+}
+
+#[test]
+fn text_commands_can_treat_special_markers_as_ordinary_text() {
+    let dir = std::env::temp_dir().join(format!("tinfer-literal-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    for file in ["config.json", "model.safetensors"] {
+        fs::copy(sample(file), dir.join(file)).unwrap();
+    }
+    let mut tokenizer: serde_json::Value =
+        serde_json::from_slice(include_bytes!("../sample/tokenizer.json")).unwrap();
+    tokenizer["added_tokens"][0]["content"] = serde_json::json!("ha ha!");
+    tokenizer["model"]["vocab"]
+        .as_object_mut()
+        .unwrap()
+        .remove("<|endoftext|>");
+    let path = dir.join("tokenizer.json");
+    fs::write(&path, tokenizer.to_string()).unwrap();
+    let path = path.to_str().unwrap();
+    let default = run(&["encode", path, "ha ha!"]);
+    let literal = run(&["encode", path, "ha ha!", "--literal-specials"]);
+    let generated = run(&[
+        "generate-text",
+        dir.to_str().unwrap(),
+        "ha ha!",
+        &sample("tokens.json"),
+        "--literal-specials",
+    ]);
+    let invalid = run(&["encode", path, "ha ha!", "--unknown"]);
+    fs::remove_dir_all(dir).unwrap();
+    assert_eq!(stdout(&default), "[11]", "{}", stderr(&default));
+    assert_eq!(stdout(&literal), "[1,2,3]", "{}", stderr(&literal));
+    assert_eq!(stdout(&generated), r#""hahaha.""#, "{}", stderr(&generated));
+    assert!(!invalid.status.success());
+}
+
+#[test]
+fn decode_limit_applies_to_both_text_outputs_before_json_escaping() {
+    let run_limited = |args: &[&str], limit: &str| {
+        Command::new(env!("CARGO_BIN_EXE_tinfer"))
+            .args(args)
+            .env("TINFER_MAX_DECODE_BYTES", limit)
+            .output()
+            .unwrap()
+    };
+    let ids = temp_file("newline-ids", "[7,7]");
+    let args = ["decode", &sample("tokenizer.json"), &ids];
+    let exact = run_limited(&args, "2");
+    assert_eq!(stdout(&exact), r#""\n\n""#, "{}", stderr(&exact));
+    for output in [
+        run_limited(&args, "1"),
+        run_limited(
+            &[
+                "generate-text",
+                &sample(""),
+                "ha ha!",
+                &sample("tokens.json"),
+            ],
+            "6",
+        ),
+    ] {
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(
+            stderr(&output).contains("decoded text exceeds"),
+            "{}",
+            stderr(&output)
+        );
+    }
+    for limit in ["", "0", "-1", "huge", "18446744073709551616"] {
+        let output = run_limited(&args, limit);
+        assert!(!output.status.success());
+        assert!(stderr(&output).contains("TINFER_MAX_DECODE_BYTES"));
+    }
+}
+
+#[test]
+fn text_sampling_preserves_special_tokens_and_uses_stdin() {
+    let tokens = temp_file("sample-text", r#"{"count": 1, "temperature": 1.0}"#);
+    let args = ["generate-text", &sample("llama"), "ha ha!", &tokens];
+    for (random, expected) in [("0.0", " ha"), ("0.9", "<|endoftext|>")] {
+        let output = run_with_stdin(&args, &format!("{random}\n"));
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert_eq!(
+            serde_json::from_slice::<String>(&output.stdout).unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn text_sampling_excludes_padded_rows_but_id_sampling_keeps_them() {
+    let dir = std::env::temp_dir().join(format!("tinfer-padded-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    for file in ["config.json", "model.safetensors"] {
+        fs::copy(sample(&format!("llama/{file}")), dir.join(file)).unwrap();
+    }
+    let mut tokenizer: serde_json::Value =
+        serde_json::from_slice(include_bytes!("../sample/llama/tokenizer.json")).unwrap();
+    tokenizer["added_tokens"] = serde_json::json!([]);
+    fs::write(dir.join("tokenizer.json"), tokenizer.to_string()).unwrap();
+
+    let tokens = temp_file("padded", r#"{"count": 1, "temperature": 1.0}"#);
+    let raw = run_with_stdin(
+        &[
+            "generate",
+            &sample("llama/model.safetensors"),
+            &sample("llama/config.json"),
+            &sample("llama/ids.json"),
+            &tokens,
+        ],
+        "0.9\n",
+    );
+    let text = run_with_stdin(
+        &["generate-text", dir.to_str().unwrap(), "ha ha!", &tokens],
+        "0.9\n",
+    );
+    fs::remove_dir_all(dir).unwrap();
+    assert_eq!(stdout(&raw), "[11]", "{}", stderr(&raw));
+    assert_eq!(stdout(&text), r#""1""#, "{}", stderr(&text));
+}
+
+#[test]
+fn text_commands_reject_bad_inputs() {
+    let ids = temp_file("unknown-token", "[1,12]");
+    let output = run(&["decode", &sample("tokenizer.json"), &ids]);
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("unknown token ID 12 at index 1"));
+    for (text, error) in [
+        ("", "at least one token"),
+        ("z", "missing byte"),
+        ("!!!!!!!!!!!!!!!!", "positions"),
+    ] {
+        let output = run(&["generate-text", &sample(""), text, &sample("tokens.json")]);
+        assert!(!output.status.success());
+        assert!(stderr(&output).contains(error), "{}", stderr(&output));
+    }
+}
+
+#[test]
 fn logits_match_sample_model() {
     let output = run(&[
         "logits",

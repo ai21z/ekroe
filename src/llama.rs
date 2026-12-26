@@ -791,7 +791,8 @@ mod tests {
     fn llama_model_generates_greedy_tokens() {
         let mut llama = tiny_llama(false);
         let tokens = parse_tokens(r#"{"count": 3}"#).unwrap();
-        let generated = generate(&mut llama, &[0, 1], &tokens, &[]).unwrap();
+        let vocab = llama.vocab_size();
+        let generated = generate(&mut llama, &[0, 1], &tokens, &[], vocab).unwrap();
         assert_eq!(generated.len(), 3);
         assert!(generated.iter().all(|&id| id < 6));
     }
