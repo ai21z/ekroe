@@ -264,7 +264,23 @@ impl LlamaModel {
                 ("o_proj.bias", config.hidden_size),
             ] {
                 let tensor_name = format!("{attn}.{name}");
-                if tensors.contains_key(&tensor_name) {
+                let present = tensors.contains_key(&tensor_name);
+                if config.model_type.as_deref() == Some("qwen3") {
+                    match config.attention_bias {
+                        Some(true) if !present => {
+                            bail!(
+                                "config.json: attention_bias is true but {tensor_name} is missing"
+                            )
+                        }
+                        Some(false) if present => {
+                            bail!(
+                                "config.json: attention_bias is false but {tensor_name} is present"
+                            )
+                        }
+                        _ => {}
+                    }
+                }
+                if present {
                     expect_shape(&tensors, &tensor_name, &[dim])?;
                 }
             }
@@ -463,6 +479,8 @@ mod tests {
             rms_norm_eps: 1e-5,
             rope_theta: 10_000.0,
             tie_word_embeddings: None,
+            attention_bias: None,
+            model_type: None,
         }
     }
 
@@ -871,6 +889,8 @@ mod tests {
             rms_norm_eps: 1e-5,
             rope_theta: 10_000.0,
             tie_word_embeddings: None,
+            attention_bias: None,
+            model_type: None,
         };
         let error = LlamaModel::new(config, tiny_tensors(false))
             .err()
@@ -896,6 +916,8 @@ mod tests {
             rms_norm_eps: 1e-5,
             rope_theta: 10_000.0,
             tie_word_embeddings: None,
+            attention_bias: None,
+            model_type: None,
         };
         let mut tensors = HashMap::new();
         add(&mut tensors, "model.embed_tokens.weight", vec![6, 8], 1);
@@ -905,5 +927,53 @@ mod tests {
             .expect("unallocatable RoPE frequencies should fail")
             .to_string();
         assert!(error.contains("RoPE frequencies"), "{error}");
+    }
+
+    #[test]
+    fn qwen3_attention_bias_true_requires_all_bias_tensors() {
+        let mut config = tiny_config();
+        config.model_type = Some("qwen3".to_string());
+        config.attention_bias = Some(true);
+        assert!(LlamaModel::new(config.clone(), tiny_tensors(true)).is_ok());
+        let mut tensors = tiny_tensors(true);
+        tensors.remove("model.layers.1.self_attn.o_proj.bias");
+        let error = LlamaModel::new(config, tensors)
+            .err()
+            .expect("missing bias tensor should fail")
+            .to_string();
+        assert!(
+            error.contains("attention_bias is true")
+                && error.contains("model.layers.1.self_attn.o_proj.bias is missing"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn qwen3_attention_bias_false_rejects_bias_tensors() {
+        let mut config = tiny_config();
+        config.model_type = Some("qwen3".to_string());
+        config.attention_bias = Some(false);
+        assert!(LlamaModel::new(config.clone(), tiny_tensors(false)).is_ok());
+        let error = LlamaModel::new(config, tiny_tensors(true))
+            .err()
+            .expect("unexpected bias tensor should fail")
+            .to_string();
+        assert!(
+            error.contains("attention_bias is false")
+                && error.contains("model.layers.0.self_attn.q_proj.bias is present"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn qwen3_attention_bias_absent_keeps_tensor_inference() {
+        let mut config = tiny_config();
+        config.model_type = Some("qwen3".to_string());
+        assert!(LlamaModel::new(config.clone(), tiny_tensors(true)).is_ok());
+        assert!(LlamaModel::new(config, tiny_tensors(false)).is_ok());
+        let mut config = tiny_config();
+        config.model_type = Some("llama".to_string());
+        config.attention_bias = Some(true);
+        assert!(LlamaModel::new(config, tiny_tensors(false)).is_ok());
     }
 }

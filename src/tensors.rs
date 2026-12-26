@@ -402,6 +402,22 @@ fn f16_to_f32(bits: u16) -> f32 {
     f32::from_bits(value)
 }
 
+fn inspect_value(value: f32) -> serde_json::Value {
+    if value.is_finite() {
+        return serde_json::json!(value);
+    }
+    serde_json::Value::String(
+        if value.is_nan() {
+            "NaN"
+        } else if value.is_sign_positive() {
+            "+Inf"
+        } else {
+            "-Inf"
+        }
+        .to_string(),
+    )
+}
+
 pub fn inspect(path: &str) -> Result<String> {
     let tensors = load_tensors(path)?;
     let mut entries: Vec<(&str, &Tensor)> = tensors
@@ -413,7 +429,10 @@ pub fn inspect(path: &str) -> Result<String> {
         .into_iter()
         .map(|(name, tensor)| -> Result<serde_json::Value> {
             let values = tensor.values()?;
-            let first = &values[..values.len().min(4)];
+            let first: Vec<serde_json::Value> = values[..values.len().min(4)]
+                .iter()
+                .map(|&value| inspect_value(value))
+                .collect();
             Ok(serde_json::json!({
                 "name": name,
                 "dtype": tensor.dtype,
@@ -877,6 +896,29 @@ mod tests {
         let error = parse_tensors(Arc::new(safetensors_bytes(header, &[0u8; 4]))).unwrap_err();
         let error = format!("{error:#}");
         assert!(error.contains("__metadata__"), "{error}");
+    }
+
+    #[test]
+    fn inspect_labels_non_finite_preview_values() {
+        let header = serde_json::json!({
+            "w": {"dtype": "F32", "shape": [4], "data_offsets": [0, 16]},
+        });
+        let mut data = Vec::new();
+        for value in [1.5f32, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        let path = std::env::temp_dir().join(format!(
+            "gpt2-inference-engine-inspect-{}.safetensors",
+            std::process::id()
+        ));
+        std::fs::write(&path, safetensors_bytes(header, &data)).unwrap();
+        let output = inspect(path.to_str().unwrap()).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let parsed: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(
+            parsed[0]["first"],
+            serde_json::json!([1.5, "NaN", "+Inf", "-Inf"])
+        );
     }
 
     #[test]

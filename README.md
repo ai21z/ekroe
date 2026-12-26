@@ -59,7 +59,7 @@ explicit error.
 
 | Command | Arguments | Output |
 | --- | --- | --- |
-| `inspect` | `<model.safetensors>` | name, dtype, shape, and first values of every tensor |
+| `inspect` | `<model.safetensors>` | name, dtype, shape, and first values of every tensor (non-finite values appear as `"NaN"`, `"+Inf"`, `"-Inf"`) |
 | `embed` | `<model.safetensors> <ids.json>` | embedding row per token ID |
 | `attn` | `<model.safetensors> <config.json> <layer> <input.json>` | one layer's attention output for the given rows |
 | `block` | `<model.safetensors> <config.json> <layer> <input.json>` | one transformer block's output for the given rows |
@@ -183,7 +183,7 @@ src/
 
 ## Tests
 
-`cargo test` runs 139 unit tests across the modules — safetensors parsing
+`cargo test` runs 145 unit tests across the modules — safetensors parsing
 (dtypes, alignment, duplicate keys/fields, metadata, range coverage, shape
 and bounds handling), math kernels, sampling (including large uniform
 vocabularies), config detection/validation for both families, GPT-2 and
@@ -199,13 +199,16 @@ were checked against an independent float64 NumPy implementation (max abs diff
 - Supports GPT-2 and dense Llama/Qwen-family decoders that follow the Hugging
   Face layout above. Mixture-of-experts checkpoints, Mistral and active
   sliding-window configurations, unsupported `model_type` values, and
-  non-default or partial RoPE settings (including top-level
-  `partial_rotary_factor`) are rejected with explicit errors; inactive Qwen
-  sliding-window metadata is tolerated and validated. Explicit
-  `tie_word_embeddings: true` overrides a separate head and uses the
-  embeddings; `tie_word_embeddings: false` requires `lm_head.weight`.
+  non-default or partial RoPE settings (`partial_rotary_factor` other than 1.0,
+  top-level or nested) are rejected with explicit errors; inactive Qwen
+  sliding-window metadata is tolerated but validated (types and
+  `layer_types` length). Qwen3 `attention_bias` must agree with the bias
+  tensors present in every layer. Explicit `tie_word_embeddings: true`
+  overrides a separate head and uses the embeddings;
+  `tie_word_embeddings: false` requires `lm_head.weight`.
 - Inspection commands reject non-finite input rows and computed outputs with
-  row/column error messages.
+  row/column error messages; `inspect` previews non-finite stored values as
+  labeled strings.
 - Token IDs in, token IDs out: there is no tokenizer, so prompts and outputs are
   JSON arrays of integer token IDs.
 - `F32`, `I32`, `F16`, and `BF16` safetensors dtypes; no quantized weights.
