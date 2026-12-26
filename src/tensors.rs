@@ -356,6 +356,12 @@ pub fn parse_tensors(file: Arc<Vec<u8>>) -> Result<HashMap<String, Tensor>> {
         });
     }
     validate_coverage(&descriptors, data.len())?;
+    let has_shared_f32 = cfg!(target_endian = "little")
+        && descriptors.iter().any(|descriptor| {
+            descriptor.dtype == "F32"
+                && bytemuck::try_cast_slice::<u8, f32>(&data[descriptor.start..descriptor.end])
+                    .is_ok()
+        });
 
     let mut tensors = HashMap::with_capacity(descriptors.len());
     for descriptor in descriptors {
@@ -381,12 +387,21 @@ pub fn parse_tensors(file: Arc<Vec<u8>>) -> Result<HashMap<String, Tensor>> {
                     )
                 }
             }
-            "I32" => Storage::I32 {
-                bytes: Arc::clone(&file),
-                offset: data_start + descriptor.start,
-                len: descriptor.elements,
-                floats: OnceLock::new(),
-            },
+            "I32" => {
+                let (stored_bytes, offset) = if descriptor.elements == 0 {
+                    (Arc::new(Vec::new()), 0)
+                } else if has_shared_f32 {
+                    (Arc::clone(&file), data_start + descriptor.start)
+                } else {
+                    (Arc::new(bytes.to_vec()), 0)
+                };
+                Storage::I32 {
+                    bytes: stored_bytes,
+                    offset,
+                    len: descriptor.elements,
+                    floats: OnceLock::new(),
+                }
+            }
             "F16" => Storage::Owned(
                 bytes
                     .as_chunks::<2>()
@@ -975,6 +990,37 @@ mod tests {
         let error = parse_tensors(Arc::new(safetensors_bytes(header, &[0u8; 4]))).unwrap_err();
         let error = format!("{error:#}");
         assert!(error.contains("__metadata__"), "{error}");
+    }
+
+    #[test]
+    fn parse_tensors_releases_file_without_shared_f32() {
+        let mut data = Vec::new();
+        for bits in [0x3f80u16, 0x4000] {
+            data.extend_from_slice(&bits.to_le_bytes());
+        }
+        data.extend_from_slice(&42i32.to_le_bytes());
+        let header = serde_json::json!({
+            "bf16": {"dtype": "BF16", "shape": [1, 2], "data_offsets": [0, 4]},
+            "empty": {"dtype": "I32", "shape": [0], "data_offsets": [4, 4]},
+            "scalar": {"dtype": "I32", "shape": [1], "data_offsets": [4, 8]},
+        });
+        let file = Arc::new(safetensors_bytes(header, &data));
+        let tensors = parse_tensors(Arc::clone(&file)).unwrap();
+        assert_eq!(Arc::strong_count(&file), 1);
+        assert_eq!(tensors.get("bf16").unwrap().values().unwrap(), &[1.0, 2.0]);
+        assert!(
+            tensors
+                .get("empty")
+                .unwrap()
+                .inspect_preview(4)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            tensors.get("scalar").unwrap().inspect_preview(4).unwrap(),
+            vec![serde_json::json!(42)]
+        );
+        assert_eq!(tensors.get("scalar").unwrap().values().unwrap(), &[42.0]);
     }
 
     #[test]

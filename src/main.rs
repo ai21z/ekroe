@@ -9,6 +9,7 @@ mod tensors;
 use std::env;
 use std::fmt;
 use std::fs;
+use std::io::BufReader;
 use std::process;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -140,8 +141,8 @@ impl<'de> DeserializeSeed<'de> for RowSeed {
 }
 
 fn read_rows(path: &str, expected_width: usize) -> Result<Vec<Vec<f32>>> {
-    let text = fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
-    let mut deserializer = serde_json::Deserializer::from_str(&text);
+    let file = fs::File::open(path).with_context(|| format!("reading {path}"))?;
+    let mut deserializer = serde_json::Deserializer::from_reader(BufReader::new(file));
     let rows = RowsSeed { expected_width }
         .deserialize(&mut deserializer)
         .context("input.json must be an array of rows")?;

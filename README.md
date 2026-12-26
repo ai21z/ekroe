@@ -80,8 +80,9 @@ explicit error.
   prompt length plus `count - 1` must fit the model's position limit (the last
   generated token needs no forward pass). `-h`/`--help` prints usage.
 - Inputs and outputs are token IDs (there is no tokenizer bundled).
-- `attn` and `block` parse `input.json` row by row and stop as soon as a row
-  exceeds the model's embedding width.
+- `attn` and `block` stream `input.json` through a buffered reader, parse rows
+  one at a time, and reject rows whose width differs from the model's embedding
+  width.
 
 ## Quick start
 
@@ -182,7 +183,10 @@ src/
   names, duplicate descriptor fields, non-string or duplicate metadata,
   overlapping ranges, gaps, trailing bytes, and shape/length mismatches are
   rejected. `I32` tensors keep shared raw bytes for exact `inspect` integers
-  and convert to `f32` lazily only when inference reads their values.
+  and convert to `f32` lazily only when inference reads their values. When no
+  aligned `F32` tensor keeps the checkpoint buffer alive, `I32` payloads are
+  copied into independent storage so the original file is released after
+  loading; empty `I32` tensors never retain the file.
 - The dot product accumulates eight lanes so the compiler vectorizes it;
   decoding stays single-threaded because the matvecs are memory-bandwidth
   bound (threading the vocabulary projection measured no gain). Vocabulary
@@ -195,7 +199,7 @@ src/
 
 ## Tests
 
-`cargo test` runs 155 unit tests across the modules — safetensors parsing
+`cargo test` runs 156 unit tests across the modules — safetensors parsing
 (dtypes, alignment, duplicate keys/fields, metadata, range coverage, shape
 and bounds handling), math kernels, sampling (including large uniform
 vocabularies), config detection/validation for both families, GPT-2 and
