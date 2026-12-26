@@ -1040,7 +1040,7 @@ mod tests {
             "ids": {"dtype": "I32", "shape": [4], "data_offsets": [0, 16]},
         });
         let path = std::env::temp_dir().join(format!(
-            "gpt2-inference-engine-inspect-i32-{}.safetensors",
+            "tinfer-inspect-i32-{}.safetensors",
             std::process::id()
         ));
         std::fs::write(&path, safetensors_bytes(header, &data)).unwrap();
@@ -1067,10 +1067,8 @@ mod tests {
         for value in [1.5f32, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             data.extend_from_slice(&value.to_le_bytes());
         }
-        let path = std::env::temp_dir().join(format!(
-            "gpt2-inference-engine-inspect-{}.safetensors",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("tinfer-inspect-{}.safetensors", std::process::id()));
         std::fs::write(&path, safetensors_bytes(header, &data)).unwrap();
         let output = inspect(path.to_str().unwrap()).unwrap();
         let _ = std::fs::remove_file(&path);

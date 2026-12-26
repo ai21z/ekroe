@@ -43,14 +43,14 @@ fn sample(name: &str) -> String {
 }
 
 fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_gpt2-inference-engine"))
+    Command::new(env!("CARGO_BIN_EXE_tinfer"))
         .args(args)
         .output()
         .expect("running the engine binary")
 }
 
 fn run_with_stdin(args: &[&str], input: &str) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_gpt2-inference-engine"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tinfer"))
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -76,7 +76,7 @@ fn stderr(output: &Output) -> String {
 
 fn temp_file(name: &str, contents: &str) -> String {
     let path: PathBuf =
-        std::env::temp_dir().join(format!("gpt2-cli-{}-{name}.json", std::process::id()));
+        std::env::temp_dir().join(format!("tinfer-cli-{}-{name}.json", std::process::id()));
     fs::write(&path, contents).expect("writing temp file");
     path.to_str().expect("temp path is UTF-8").to_string()
 }
@@ -403,7 +403,7 @@ fn help_flag_prints_usage() {
     for flag in ["-h", "--help"] {
         let output = run(&[flag]);
         assert!(output.status.success());
-        assert!(stdout(&output).contains("usage:"));
+        assert!(stdout(&output).starts_with("usage: tinfer "));
     }
 }
 

@@ -1,0 +1,121 @@
+# Architecture
+
+Tinfer implements both forward passes in Rust. It uses `serde` and
+`serde_json` for JSON, `anyhow` for errors and `bytemuck` for zero-copy
+`f32` views.
+
+## Model families
+
+| Component | GPT-2 | Llama / Qwen (dense) |
+| --- | --- | --- |
+| Normalization | LayerNorm (`eps = 1e-5`) | RMSNorm (`rms_norm_eps`) |
+| Positions | learned `wpe` | RoPE, half-split pairs, `rope_theta` |
+| Attention | multi-head, fused QKV (`c_attn`) | grouped-query (`num_key_value_heads`), separate q/k/v/o projections, optional q/k/v/o biases |
+| MLP | `c_fc` → GELU (tanh) → `c_proj` | SwiGLU, SiLU(`gate`) × `up` → `down` |
+| Weight layout | Conv1D `[in, out]` | `nn.Linear` `[out, in]` |
+| Output head | `wte` rows | `lm_head.weight`, or `model.embed_tokens.weight` when tied |
+| Tensor names | `wte.weight`, `wpe.weight`, `h.{i}.*`, `ln_f.*` | `model.embed_tokens.weight`, `model.layers.{i}.*`, `model.norm.weight` |
+
+See [Configuration](configuration.md#how-tinfer-selects-a-model) for
+architecture detection, optional fields and output weight selection.
+
+## From prompt to logits
+
+`Model::logits` starts a sequence. It clears the per-layer key and value
+(KV) caches and processes the prompt. GPT-2 adds learned position vectors
+to its token embeddings. Llama and Qwen apply rotary position embeddings
+(RoPE) inside attention.
+
+Each block normalizes its input before attention and again before the MLP.
+Both operations have a residual connection. After the last block, Tinfer
+normalizes the final row and takes its dot product with each row of the
+output head. Each result is the logit for one token in the vocabulary.
+
+### Projections and positions
+
+GPT-2 stores Conv1D weights in `[in, out]` order, transposed relative to
+`nn.Linear`. Tinfer computes `x @ W + b` directly in that layout.
+
+Llama and Qwen use the `nn.Linear` layout, `[out, in]`. The
+`linear_transposed` function computes a vectorized dot product with each
+weight row. RoPE pairs the first half of each head with the second half
+and rotates each pair using `inv_freq[i] = rope_theta^(-2i/head_dim)`.
+The rotation angle at position `p` is `p * inv_freq[i]`. Tinfer computes
+these rotations once per position and reuses them across heads and layers.
+Qwen3 can also apply RMSNorm to each query and key head before rotation.
+
+### Attention and cached decoding
+
+Each layer appends the current key and value before computing attention.
+A token can attend to itself and earlier tokens. Tinfer scales each
+query-key dot product by `1 / sqrt(head_dim)`, applies softmax and uses
+the resulting weights to sum the values.
+
+With grouped-query attention (GQA), query head `head` uses KV head
+`head / (n_heads / n_kv_heads)` with integer division. In the
+[Qwen3 sample](../sample/llama/config.json), query heads 0 and 1 share
+KV head 0, and heads 2 and 3 share KV head 1.
+
+Once the prompt has filled the caches, `Model::step` processes one new
+token. The cache length gives its position. Each step scores the full
+vocabulary. The generation loop stops as soon as it picks the last
+requested token.
+
+### Decoding choices
+
+Greedy decoding picks the largest logit. When scores tie, the lower token
+ID wins. Sampling also breaks ties by token ID.
+
+For sampling, Tinfer computes `exp((logit - max_logit) / temperature)`
+in `f64` and sorts the weights from largest to smallest. It keeps the
+shortest prefix whose share of the total mass reaches `top_p`. Given `r` from
+stdin, it picks the first token whose cumulative weight exceeds
+`r * kept_mass`. Accumulating in `f64` helps
+keep sampling accurate when a large vocabulary has uniform weights.
+
+## Loading a checkpoint
+
+Before decoding any tensor, Tinfer checks the safetensors header. It rejects
+duplicate names or descriptor fields, duplicate metadata keys, non-string
+metadata, overlapping ranges, gaps, trailing bytes and mismatches between
+shape and data length.
+
+Tinfer reads the file into a shared byte buffer. It can use aligned `F32`
+tensors in place. It copies misaligned floats and expands `F16` and `BF16`
+values to `f32`. The [memory measurements](benchmarks.md#memory-use)
+show how much extra space this can take.
+
+Tinfer keeps the raw bytes of `I32` tensors so `inspect` can display exact
+integers. It converts them to `f32` only when inference reads them. If a
+non-empty aligned `F32` tensor already needs the file buffer, `I32` tensors
+share it. Otherwise Tinfer copies the integer payloads and releases the
+file buffer after loading. On I32-only checkpoints, both copies briefly
+coexist during parsing, which raises peak memory use. Empty tensors never
+keep the buffer alive.
+
+## CPU execution
+
+The `dot` kernel uses eight accumulators so the compiler can vectorize it.
+Decoding runs on one thread.
+
+Tinfer validates the output head once per scoring pass and reads contiguous
+rows. Attention reuses a single score buffer and normalizes it in place.
+Qwen q/k RMSNorm also updates each head in place.
+Sampling checks for non-finite logits while finding the maximum and keeps
+the selected prefix without allocating a separate buffer.
+
+Release builds use LTO, one codegen unit and `panic = "abort"`.
+
+## Code layout
+
+```
+src/
+  main.rs       CLI parsing and command dispatch
+  config.rs     GPT-2 and Llama/Qwen config parsing, defaults, validation
+  tensors.rs    safetensors parsing, Tensor storage, row access, inspect
+  math.rs       dot, dot_rows, softmax_in_place, silu, linear [in, out], linear_transposed [out, in]
+  sampling.rs   tokens.json options, greedy/top-p sampling, stdin randoms
+  model.rs      Model trait, config to model dispatch, shared generate loop
+  gpt2.rs       GPT-2 forward pass (LayerNorm, Conv1D attention, GELU MLP)
+  llama.rs      Llama/Qwen forward pass (RMSNorm, RoPE, GQA, SwiGLU, lm_head)
+```

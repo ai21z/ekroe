@@ -255,7 +255,14 @@ fn generate(
     serde_json::to_string(&generated).context("serializing generated ids to JSON")
 }
 
-const USAGE: &str = "usage: inspect <model.safetensors> | embed <model.safetensors> <ids.json> | attn <model.safetensors> <config.json> <layer> <input.json> | block <model.safetensors> <config.json> <layer> <input.json> | logits <model.safetensors> <config.json> <ids.json> | generate <model.safetensors> <config.json> <ids.json> <tokens.json>";
+const USAGE: &str = "usage: tinfer <command> [arguments]
+
+  inspect <model.safetensors>
+  embed <model.safetensors> <ids.json>
+  attn <model.safetensors> <config.json> <layer> <input.json>
+  block <model.safetensors> <config.json> <layer> <input.json>
+  logits <model.safetensors> <config.json> <ids.json>
+  generate <model.safetensors> <config.json> <ids.json> <tokens.json>";
 
 fn main() {
     let args: Vec<String> = env::args().collect();
