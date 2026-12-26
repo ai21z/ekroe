@@ -3,8 +3,9 @@
 ## Qwen3-0.6B on a Ryzen 9 9900X
 
 With four threads and BF16 packing, the release CLI generated
-**50.66 tokens/s** after processing the prompt. Packing uses extra RAM
-and takes time up front. It paid off on the longer request.
+**50.66 tokens/s** after processing the prompt. Packing used more RAM
+and made the first prompt slower. The faster decoding saved time on the
+longer request.
 
 | Mode | Median tokens/s | Six-run range | Load | First prompt |
 | --- | ---: | ---: | ---: | ---: |
@@ -13,8 +14,9 @@ and takes time up front. It paid off on the longer request.
 
 For 32 tokens, the default finished slightly sooner (1.56 s versus
 1.59 s). For 128 tokens, packing cut the time from 4.32 s to 3.64 s.
-Each `generate` command ran once, timed from launch to exit including
-model loading. Both modes generated the same IDs at each length.
+Each `generate` command ran once. Timing started at launch, included
+model loading and ended when the process exited. Both modes produced
+the same IDs at each length.
 
 ### Hardware and method
 
@@ -134,10 +136,10 @@ cargo run --release -- bench sample/llama/model.safetensors sample/llama/config.
 
 ## Earlier results before AVX-512 packing
 
-An earlier comparison on pretrained [Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B/tree/c1899de289a04d12100db370d81485cdf75e47ca)
-measured an increase from 22.59 to 42.75 tokens per second. At a steady
-rate after the prompt, that would bring the time for 100 more tokens
-down to about 2.34 seconds from 4.43 seconds.
+On pretrained [Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B/tree/c1899de289a04d12100db370d81485cdf75e47ca),
+decoding speed rose from 22.59 to 42.75 tokens per second. At those
+rates, generating 100 more tokens after the prompt would take about
+4.43 seconds on the baseline build and 2.34 seconds on the faster build.
 
 | Build | Threads | Median tokens/s | Range across runs | Peak RAM |
 | --- | ---: | ---: | ---: | ---: |
@@ -212,9 +214,10 @@ rules that determine when Tinfer keeps the file buffer.
 
 ## Tokenizer
 
-You only need a full GPT-2 or Qwen `tokenizer.json` to time the tokenizer.
-Keep it outside the repository. The bundled samples cover too few
-characters for this benchmark. To use the same Qwen3 tokenizer, run
+To time the tokenizer, download a full GPT-2 or Qwen `tokenizer.json`
+outside the repository. You can skip the model weights. The bundled
+samples cover too few characters for this benchmark. These commands
+use the Qwen3 tokenizer from the benchmark.
 
 ```sh
 curl -fL -o /tmp/qwen3-tokenizer.json https://huggingface.co/Qwen/Qwen3-0.6B/resolve/c1899de289a04d12100db370d81485cdf75e47ca/tokenizer.json

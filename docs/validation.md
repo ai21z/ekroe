@@ -93,11 +93,11 @@ The CLI test reproduces this case with 12 rows and an 11-token vocabulary.
 
 ### Forward passes
 
-The maximum absolute difference between Tinfer and an independent NumPy
-implementation of the Llama/Qwen forward pass was about `2e-6` on the
-`sample/llama/` logits. The NumPy implementation used float64.
+An independent NumPy implementation ran the Llama/Qwen forward pass
+in float64. The largest absolute difference from Tinfer's logits on
+`sample/llama/` was about `2e-6`.
 
-The pretrained checkpoint comparisons below ran outside the repository,
+The pretrained checkpoint comparisons ran outside the repository,
 separately from `cargo test`. The reference used Hugging Face Transformers
 5.27.1 and PyTorch 2.16.0+cpu in float32.
 
@@ -107,11 +107,11 @@ separately from `cargo test`. The reference used Hugging Face Transformers
 | `Qwen/Qwen3-0.6B` | `BF16`, 311 tensors | 1, 8, 33, 129 | `3.4e-5` to `6.3e-5` | `3.8e-6` |
 | `Qwen/Qwen2.5-0.5B` | `BF16`, 290 tensors | 1, 8, 33 | `9.2e-5` to `2.67e-4` | `2.2e-5` |
 
-Tinfer and the reference agreed on the top-1 prediction for every prompt.
-The top-5 sets also matched (5/5 overlap). Greedy generation matched token
-for token. The GPT-2 runs generated 8 tokens for the 1-, 8-
-and 33-token prompts and 4 for the 129-token prompt. GPT-2's `embed` output
-matched the reference embeddings exactly.
+For every prompt, Tinfer and the reference picked the same top-1 token
+and the same top-5 set (5/5 overlap). Greedy generation matched token
+for token. The GPT-2 runs generated 8 tokens for the 1-, 8- and 33-token
+prompts and 4 for the 129-token prompt. GPT-2's `embed` output matched
+the reference embeddings exactly.
 
 On all three checkpoints, `inspect` matched every tensor's name, dtype,
 shape and first values. Across 8 greedy steps, the maximum absolute

@@ -138,6 +138,19 @@ fn literal_raw_specials_still_go_through_normalized_matching() {
 }
 
 #[test]
+fn generated_text_counts_split_characters_and_invalid_bytes() {
+    let mut decoder = super::TextDecoder::new(5);
+    decoder.push(&[0xc3], 1).unwrap();
+    decoder.push(&[0xa9, 0xff], 0).unwrap();
+    assert_eq!(decoder.finish().unwrap(), "é\u{fffd}");
+    let mut decoder = super::TextDecoder::new(3);
+    assert!(decoder.push(&[0xff], 1).is_err());
+    let mut decoder = super::TextDecoder::new(2);
+    decoder.push(&[0xc3], 0).unwrap();
+    assert!(decoder.finish().is_err());
+}
+
+#[test]
 fn decode_limit_counts_the_final_utf8_bytes_including_replacements() {
     let mut file: Value = serde_json::from_slice(QW).unwrap();
     file["added_tokens"] = json!([

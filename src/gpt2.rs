@@ -373,6 +373,7 @@ impl Gpt2Model {
         expect_shape(&tensors, "wpe.weight", &[max_positions, config.n_embd])?;
         expect_shape(&tensors, "ln_f.weight", &[config.n_embd])?;
         expect_shape(&tensors, "ln_f.bias", &[config.n_embd])?;
+        crate::tensors::check_layer_indices(&tensors, "h.", config.n_layer)?;
         for layer in 0..config.n_layer {
             validate_block_layer(&config, &tensors, layer)?;
         }
@@ -905,6 +906,13 @@ mod tests {
         let model = tiny_model();
         assert_eq!(model.vocab_size(), 6);
         assert_eq!(model.max_positions(), 8);
+    }
+
+    #[test]
+    fn gpt2_rejects_undeclared_layers() {
+        let mut config = tiny_config();
+        config.n_layer = 0;
+        assert!(Gpt2Model::new(config, tiny_tensors()).is_err());
     }
 
     #[test]

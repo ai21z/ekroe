@@ -153,8 +153,10 @@ fn decode_limit_applies_to_both_text_outputs_before_json_escaping() {
     let args = ["decode", &sample("tokenizer.json"), &ids];
     let exact = run_limited(&args, "2");
     assert_eq!(stdout(&exact), r#""\n\n""#, "{}", stderr(&exact));
+    let sampled = temp_file("over-budget", r#"{"count":2,"temperature":1}"#);
     for output in [
         run_limited(&args, "1"),
+        run_limited(&["generate-text", &sample(""), "ha!", &sampled], "1"),
         run_limited(
             &[
                 "generate-text",
@@ -178,6 +180,8 @@ fn decode_limit_applies_to_both_text_outputs_before_json_escaping() {
         assert!(!output.status.success());
         assert!(stderr(&output).contains("TINFER_MAX_DECODE_BYTES"));
     }
+    fs::remove_file(sampled).unwrap();
+    fs::remove_file(ids).unwrap();
 }
 
 #[test]
@@ -606,6 +610,74 @@ fn help_flag_prints_usage() {
         assert!(output.status.success());
         assert!(stdout(&output).starts_with("usage: tinfer "));
     }
+}
+
+#[test]
+fn rejects_trailing_arguments_before_opening_files() {
+    for (command, arity) in [
+        ("inspect", 1),
+        ("embed", 2),
+        ("attn", 4),
+        ("block", 4),
+        ("logits", 3),
+        ("generate", 4),
+        ("--help", 0),
+    ] {
+        let mut args = vec![command];
+        args.extend(std::iter::repeat_n("file", arity));
+        args.push("--bogus");
+        let out = run(&args);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(
+            stderr(&out).contains("usage:"),
+            "{command}: {}",
+            stderr(&out)
+        );
+    }
+}
+
+#[test]
+fn closed_stdout_is_a_regular_io_error() {
+    let tokens = temp_file("pipe", r#"{"count":1,"temperature":1}"#);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tinfer"))
+        .args([
+            "generate",
+            &sample("model.safetensors"),
+            &sample("config.json"),
+            &sample("ids.json"),
+            &tokens,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Hold generation at stdin until the read end of stdout is closed.
+    drop(child.stdout.take());
+    child.stdin.take().unwrap().write_all(b"0.5\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    fs::remove_file(tokens).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(!stderr(&out).contains("panicked"));
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn rejects_non_unicode_arguments_without_panicking() {
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStringExt;
+    #[cfg(windows)]
+    use std::os::windows::ffi::OsStringExt;
+    #[cfg(unix)]
+    let invalid = std::ffi::OsString::from_vec(vec![0xff]);
+    #[cfg(windows)]
+    let invalid = std::ffi::OsString::from_wide(&[0xd800]);
+    let out = Command::new(env!("CARGO_BIN_EXE_tinfer"))
+        .arg(invalid)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("Unicode"));
 }
 
 #[test]

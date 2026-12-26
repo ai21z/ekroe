@@ -4,6 +4,7 @@ use std::io::{self, BufRead};
 use anyhow::{Context, Result, bail};
 
 #[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Tokens {
     pub count: usize,
     #[serde(default)]
@@ -17,7 +18,10 @@ fn full_top_p() -> f64 {
 }
 
 pub fn parse_tokens(text: &str) -> Result<Tokens> {
-    let tokens: Tokens = serde_json::from_str(text).context("tokens.json is not valid JSON")?;
+    if !text.trim_start().starts_with('{') {
+        bail!("tokens.json must be a JSON object");
+    }
+    let tokens: Tokens = serde_json::from_str(text).context("invalid tokens.json")?;
     if let Some(temperature) = tokens.temperature
         && (!temperature.is_finite() || temperature <= 0.0)
     {
@@ -113,7 +117,14 @@ pub fn sample_token(scores: &[f32], temperature: f64, top_p: f64, r: f64) -> Res
         .map(|&score| ((score as f64 - max) / temperature).exp())
         .collect();
     let mut order: Vec<usize> = (0..weights.len()).collect();
-    order.sort_by(|&a, &b| weights[b].total_cmp(&weights[a]).then(a.cmp(&b)));
+    // Distinct logits can round to the same weight at high temperatures.
+    order.sort_unstable_by(|&a, &b| {
+        if scores[a] == scores[b] {
+            a.cmp(&b)
+        } else {
+            scores[b].total_cmp(&scores[a])
+        }
+    });
     let (kept_len, kept_mass) = if top_p >= 1.0 {
         (order.len(), order.iter().map(|&id| weights[id]).sum())
     } else {
@@ -172,6 +183,8 @@ mod tests {
 
     #[test]
     fn sample_token_breaks_ties_by_lower_id() {
+        assert_eq!(sample_token(&[-0.0, 0.0], 1.0, 0.1, 0.0).unwrap(), 0);
+        assert_eq!(sample_token(&[0.0, 1.0], 1e20, 0.1, 0.0).unwrap(), 1);
         assert_eq!(sample_token(&[0.0, 0.0, 0.0], 1.0, 1.0, 0.1).unwrap(), 0);
         assert_eq!(sample_token(&[0.0, 0.0, 0.0], 1.0, 1.0, 0.4).unwrap(), 1);
         assert_eq!(sample_token(&[0.0, 0.0, 0.0], 1.0, 1.0, 0.9).unwrap(), 2);
@@ -240,6 +253,17 @@ mod tests {
             let text = format!(r#"{{"count": 2, "temperature": 0.8, "top_p": {top_p}}}"#);
             let error = parse_tokens(&text).unwrap_err().to_string();
             assert!(error.contains("top_p must be in (0, 1]"), "{error}");
+        }
+    }
+
+    #[test]
+    fn token_settings_require_an_object_with_known_keys() {
+        for text in [
+            "[3]",
+            r#"{"count":3,"temprature":1}"#,
+            r#"{"count":1,"count":3}"#,
+        ] {
+            assert!(parse_tokens(text).is_err(), "{text}");
         }
     }
 

@@ -32,10 +32,10 @@ original text. Qwen normalizes the remaining text to NFC with
 0.22.2. GPT-2 leaves the text unchanged. The second pass looks for
 tokens marked `normalized: true`.
 
-With `--literal-specials`, a special marker stays in the text. Suppose
-the first pass finds the special marker `ha!`. It resumes searching
-after the marker, so it skips the ordinary added token `a!` inside it.
-If `a!` belongs to the second pass, that pass can still match it.
+With `--literal-specials`, special markers stay in the text. If the
+first pass finds the special marker `ha!`, it resumes searching after
+the marker and skips the ordinary added token `a!` inside it. The second
+pass can still match `a!` if it belongs to that pass.
 
 Tinfer splits off leading ASCII words, contractions and digits directly.
 When it can't determine the next boundary, `fancy-regex` splits the rest
@@ -120,12 +120,15 @@ Some checkpoints pad the output matrix with rows that have no matching
 token. To avoid selecting an ID it can't decode, `generate-text` considers
 only IDs in the tokenizer. `generate` keeps the full output vocabulary.
 
-For sampling, Tinfer computes `exp((logit - max_logit) / temperature)`
-in `f64` and sorts the weights from largest to smallest. It keeps the
-shortest prefix whose share of the total mass reaches `top_p`. Using the
-random value `r` supplied on stdin, Tinfer picks the first token whose
-cumulative weight exceeds `r * kept_mass`. Summing in `f64`
-reduces rounding error when many tokens have the same weight.
+For sampling, each token gets a weight of `exp((logit - max_logit) / temperature)`
+in `f64`. At high temperatures, different logits can round to the same
+weight. Ranking tokens by logit keeps the higher score first.
+
+Starting with the highest logit, Tinfer keeps tokens until their share
+of the total weight reaches `top_p`. It reads a random value `r` from
+stdin and picks the first token whose cumulative weight exceeds
+`r * kept_mass`. Summing in `f64` reduces rounding error when many
+tokens have the same weight.
 
 ## Loading a checkpoint
 

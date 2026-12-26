@@ -62,6 +62,22 @@ pub fn generate(
     randoms: &[f64],
     output_vocab: usize,
 ) -> Result<Vec<usize>> {
+    let mut generated = Vec::with_capacity(tokens.count.min(1024));
+    generate_into(model, ids, tokens, randoms, output_vocab, |_, id| {
+        generated.push(id);
+        Ok(())
+    })?;
+    Ok(generated)
+}
+
+pub fn generate_into(
+    model: &mut dyn Model,
+    ids: &[usize],
+    tokens: &Tokens,
+    randoms: &[f64],
+    output_vocab: usize,
+    mut emit: impl FnMut(usize, usize) -> Result<()>,
+) -> Result<()> {
     validate_generation(model, ids, tokens)?;
     if tokens.temperature.is_some() && randoms.len() < tokens.count {
         bail!(
@@ -72,10 +88,9 @@ pub fn generate(
         );
     }
     if tokens.count == 0 {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let mut logits = model.logits(ids)?;
-    let mut generated = Vec::with_capacity(tokens.count.min(1024));
     for step in 0..tokens.count {
         // Padded output rows have no token in the checkpoint's tokenizer.
         let scores = logits
@@ -91,13 +106,13 @@ pub fn generate(
             }
             None => argmax(scores)?,
         };
-        generated.push(best);
+        emit(step, best)?;
         if step + 1 == tokens.count {
             break;
         }
         logits = model.step(best)?;
     }
-    Ok(generated)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -169,6 +184,18 @@ mod tests {
         let generated = generate(&mut model, &[0, 1], &tokens, &[], 3).unwrap();
         assert_eq!(generated, vec![1, 1, 1]);
         assert_eq!(model.positions_seen, vec![2, 3]);
+    }
+
+    #[test]
+    fn output_error_stops_generation_before_the_next_step() {
+        let mut model = stub(vec![0.0, 0.9, 0.1]);
+        let tokens = parse_tokens(r#"{"count": 3}"#).unwrap();
+        let error = generate_into(&mut model, &[0], &tokens, &[], 3, |_, _| {
+            bail!("output limit")
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "output limit");
+        assert!(model.positions_seen.is_empty());
     }
 
     #[test]

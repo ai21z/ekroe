@@ -13,11 +13,9 @@ score every possible next token or inspect a `safetensors` file.
 
 ## Quick start
 
-The repository pins Rust 1.101.0 and includes two tiny models. No
-checkpoint download is needed.
-
-From the repository root, try the GPT-2 sample. It has random weights
-and a vocabulary of just 12 tokens.
+The repository pins Rust 1.101.0 and includes two tiny models you can
+run without downloading a checkpoint. Start with the GPT-2 sample from
+the repository root. It has random weights and a 12-token vocabulary.
 
 ```sh
 cargo run --release -- encode sample/tokenizer.json 'ha ha!'
@@ -26,7 +24,7 @@ cargo run --release -- generate-text sample 'ha ha!' sample/tokens.json
 # "hahaha."
 ```
 
-Use the same prompt from `ids.json` to see the four generated IDs.
+The same prompt is in `ids.json`. This command prints the four new token IDs.
 
 ```sh
 cargo run --release -- generate sample/model.safetensors sample/config.json sample/ids.json sample/tokens.json
@@ -76,10 +74,10 @@ set a temperature and supply one random number per token on stdin.
 
 ## CPU performance
 
-On an AMD Ryzen 9 9900X, pretrained Qwen3-0.6B generated **50.66 tokens/second**
-with lossless BF16 packing. Packing used about 875 MiB more RAM and
-took longer to process the first prompt. The default can finish short
-requests sooner.
+With lossless BF16 packing, pretrained Qwen3-0.6B generated **50.66 tokens/second**
+on an AMD Ryzen 9 9900X after processing the prompt. Packing used about
+875 MiB more RAM and slowed down the first prompt, so the default can
+finish short requests sooner.
 
 | Qwen3-0.6B | Median tokens/second | First prompt |
 | --- | ---: | ---: |

@@ -608,6 +608,22 @@ pub fn tensor<'a>(tensors: &'a HashMap<String, Tensor>, name: &str) -> Result<&'
     tensors.get(name).with_context(|| format!("missing {name}"))
 }
 
+// Per-layer shape checks catch missing weights. Also reject layers the model would skip.
+pub fn check_layer_indices(
+    tensors: &HashMap<String, Tensor>,
+    prefix: &str,
+    count: usize,
+) -> Result<()> {
+    for name in tensors.keys() {
+        if let Some((index, _)) = name.strip_prefix(prefix).and_then(|s| s.split_once('.'))
+            && !matches!(index.parse::<usize>(), Ok(i) if i < count)
+        {
+            bail!("{name}: layer index out of range for {count} configured layers");
+        }
+    }
+    Ok(())
+}
+
 pub fn expect_shape(
     tensors: &HashMap<String, Tensor>,
     name: &str,

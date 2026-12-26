@@ -113,6 +113,7 @@ struct ProjectionPool {
     workers: Vec<ProjectionWorker>,
     pack: bool,
     used_packing: Cell<bool>,
+    used_threads: Cell<usize>,
 }
 
 thread_local! {
@@ -121,7 +122,7 @@ thread_local! {
 
 pub fn projection_stats() -> (usize, bool) {
     POOL.with(|slot| match slot.get() {
-        Some(Ok(pool)) => (pool.workers.len() + 1, pool.used_packing.get()),
+        Some(Ok(pool)) => (pool.used_threads.get(), pool.used_packing.get()),
         _ => (1, false),
     })
 }
@@ -150,6 +151,7 @@ impl ProjectionPool {
             workers,
             pack,
             used_packing: Cell::new(false),
+            used_threads: Cell::new(1),
         })
     }
 
@@ -185,8 +187,10 @@ impl ProjectionPool {
         }
         let mut output = project_range(input, matrix, 0..local);
         output.reserve_exact(rows - local);
+        let mut threads = 1;
         for (i, worker) in self.workers[..sent].iter().enumerate() {
             if let Some(part) = receive(&worker.results, self.pack) {
+                threads += 1;
                 output.extend(part);
             } else {
                 let start = local + i * stride;
@@ -196,6 +200,7 @@ impl ProjectionPool {
         if sent < self.workers.len() {
             output.extend(project_range(input, matrix, local + sent * stride..rows));
         }
+        self.used_threads.set(threads);
         output
     }
 }
@@ -370,6 +375,7 @@ mod tests {
                 .collect(),
             pack: false,
             used_packing: Cell::new(false),
+            used_threads: Cell::new(1),
         };
         #[cfg(target_arch = "x86_64")]
         {
@@ -378,8 +384,11 @@ mod tests {
         let expected = bf16_rows(&input, matrix.elements());
         assert_eq!(pool.project(&input, matrix, rows), expected);
         assert_eq!(pool.used_packing.get(), pool.pack);
+        let active = pool.workers.len() + 1;
+        assert_eq!(pool.used_threads.get(), active);
         pool.workers.push(ProjectionWorker { jobs, results });
         assert_eq!(pool.project(&input, matrix, rows), expected);
+        assert_eq!(pool.used_threads.get(), active);
     }
 
     #[test]

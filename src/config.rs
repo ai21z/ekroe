@@ -1,6 +1,8 @@
 use std::fs;
 
 use anyhow::{Context, Result, bail};
+use serde::de::{self, MapAccess, Visitor};
+use serde_json::{Value, json};
 
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct Gpt2Config {
@@ -88,7 +90,6 @@ fn default_rms_norm_eps() -> f32 {
     1e-6
 }
 
-const GPT2_MODEL_TYPES: [&str; 1] = ["gpt2"];
 const LLAMA_MODEL_TYPES: [&str; 6] = ["llama", "qwen", "qwen2", "qwen2_5", "qwen2.5", "qwen3"];
 const MOE_KEYS: [&str; 7] = [
     "num_experts",
@@ -100,61 +101,111 @@ const MOE_KEYS: [&str; 7] = [
     "n_shared_experts",
 ];
 
+// A plain Value would silently keep the last occurrence of a configuration key.
+struct ConfigObject(Value);
+
+impl<'de> serde::Deserialize<'de> for ConfigObject {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Fields;
+        impl<'de> Visitor<'de> for Fields {
+            type Value = ConfigObject;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a configuration object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<ConfigObject, A::Error> {
+                let mut fields = serde_json::Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if fields.contains_key(&key) {
+                        return Err(de::Error::custom(format!("duplicate config key {key:?}")));
+                    }
+                    let value = match key.as_str() {
+                        "rope_parameters" | "rope_scaling" => map
+                            .next_value::<Option<ConfigObject>>()?
+                            .map_or(Value::Null, |v| v.0),
+                        _ => map.next_value()?,
+                    };
+                    fields.insert(key, value);
+                }
+                Ok(ConfigObject(Value::Object(fields)))
+            }
+        }
+        deserializer.deserialize_map(Fields)
+    }
+}
+
+fn require_setting(config: &Value, key: &str, supported: Value) -> Result<()> {
+    if let Some(value) = config.get(key)
+        && *value != supported
+    {
+        bail!("config.json: unsupported {key} {value}, expected {supported}");
+    }
+    Ok(())
+}
+
 pub fn parse_config(text: &str) -> Result<ModelConfig> {
-    let value: serde_json::Value =
-        serde_json::from_str(text).context("config.json is not valid JSON")?;
-    let model_type = match value.get("model_type") {
-        None => None,
-        Some(value) => Some(
-            value
-                .as_str()
-                .with_context(|| format!("config.json: model_type must be a string, got {value}"))?
-                .to_ascii_lowercase(),
-        ),
-    };
-    if let Some(model_type) = &model_type {
-        if model_type == "mistral" {
-            bail!(
-                "config.json: model_type \"mistral\" requires sliding-window attention, which is not supported"
-            );
-        }
-        reject_moe(&value, Some(model_type))?;
-        if model_type != "gpt2" {
-            reject_sliding_window(&value, Some(model_type))?;
-        }
-        if GPT2_MODEL_TYPES.contains(&model_type.as_str()) {
-            let config: Gpt2Config = serde_json::from_value(value).context(
-                "config.json is not a valid GPT-2 config (needs n_embd, n_head, n_layer)",
-            )?;
-            validate_gpt2(&config)?;
-            return Ok(ModelConfig::Gpt2(config));
-        }
-        if LLAMA_MODEL_TYPES.contains(&model_type.as_str()) {
-            let raw: RawLlamaConfig = serde_json::from_value(value).context(
-                "config.json is not a valid Llama/Qwen config (needs hidden_size, num_attention_heads, num_hidden_layers, intermediate_size)",
-            )?;
-            return Ok(ModelConfig::Llama(resolve_llama(raw, Some(model_type))?));
-        }
+    let ConfigObject(value) =
+        serde_json::from_str(text).map_err(|e| anyhow::anyhow!("invalid config.json: {e}"))?;
+    let model_type = value
+        .get("model_type")
+        .map(|v| {
+            v.as_str()
+                .map(str::to_ascii_lowercase)
+                .with_context(|| format!("config.json: model_type must be a string, got {v}"))
+        })
+        .transpose()?;
+    let kind = model_type.as_deref();
+    if kind == Some("mistral") {
         bail!(
-            "config.json: unsupported model_type {model_type:?}; supported model types: gpt2, llama, qwen2, qwen3"
+            "config.json: model_type \"mistral\" requires sliding-window attention, which is not supported"
         );
     }
-    reject_moe(&value, None)?;
-    reject_sliding_window(&value, None)?;
-    if value.get("n_embd").is_some() {
+    reject_moe(&value, kind)?;
+    if kind != Some("gpt2") {
+        reject_sliding_window(&value, kind)?;
+    }
+    let gpt2 = match kind {
+        Some("gpt2") => true,
+        Some(t) if LLAMA_MODEL_TYPES.contains(&t) => false,
+        Some(t) => bail!(
+            "config.json: unsupported model_type {t:?}; supported model types: gpt2, llama, qwen, qwen2, qwen2_5, qwen2.5, qwen3"
+        ),
+        None if value.get("n_embd").is_some() => true,
+        None if value.get("hidden_size").is_some() => false,
+        None => bail!(
+            "config.json: cannot detect architecture (expected n_embd for GPT-2 or hidden_size for Llama/Qwen)"
+        ),
+    };
+    if gpt2 {
+        require_setting(&value, "layer_norm_epsilon", json!(1e-5))?;
+        require_setting(&value, "scale_attn_weights", json!(true))?;
+        require_setting(&value, "scale_attn_by_inverse_layer_idx", json!(false))?;
+        require_setting(&value, "reorder_and_upcast_attn", json!(false))?;
+        require_setting(&value, "add_cross_attention", json!(false))?;
+        require_setting(&value, "tie_word_embeddings", json!(true))?;
+        if let Some(act) = value.get("activation_function")
+            && !matches!(act.as_str(), Some("gelu_new" | "gelu_pytorch_tanh"))
+        {
+            bail!(
+                "config.json: unsupported activation_function {act}, expected gelu_new or gelu_pytorch_tanh"
+            );
+        }
         let config: Gpt2Config = serde_json::from_value(value)
             .context("config.json is not a valid GPT-2 config (needs n_embd, n_head, n_layer)")?;
-        validate_gpt2(&config)?;
+        config.qkv_width()?;
         Ok(ModelConfig::Gpt2(config))
-    } else if value.get("hidden_size").is_some() {
+    } else {
+        if let Some(act) = value.get("hidden_act")
+            && !matches!(act.as_str(), Some("silu" | "swish"))
+        {
+            bail!("config.json: unsupported hidden_act {act}, expected silu or swish");
+        }
+        require_setting(&value, "mlp_bias", json!(false))?;
         let raw: RawLlamaConfig = serde_json::from_value(value).context(
             "config.json is not a valid Llama/Qwen config (needs hidden_size, num_attention_heads, num_hidden_layers, intermediate_size)",
         )?;
-        Ok(ModelConfig::Llama(resolve_llama(raw, None)?))
-    } else {
-        bail!(
-            "config.json: cannot detect architecture (expected n_embd for GPT-2 or hidden_size for Llama/Qwen)"
-        )
+        Ok(ModelConfig::Llama(resolve_llama(raw, kind)?))
     }
 }
 
@@ -254,11 +305,6 @@ fn reject_sliding_window(value: &serde_json::Value, model_type: Option<&str>) ->
             "config.json: sliding-window attention is not supported (sliding_window is {window})"
         );
     }
-    Ok(())
-}
-
-fn validate_gpt2(config: &Gpt2Config) -> Result<()> {
-    config.qkv_width()?;
     Ok(())
 }
 
@@ -453,6 +499,48 @@ fn resolve_rope_object(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_rejects_duplicate_fields_and_unsupported_math() {
+        for text in [
+            r#"{"model_type":"mixtral","model_\u0074ype":"gpt2"}"#,
+            r#"{"rope_parameters":{"rope_theta":64,"rope_theta":32}}"#,
+        ] {
+            assert!(
+                parse_config(text)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("duplicate config key")
+            );
+        }
+        for (src, settings) in [
+            (
+                include_str!("../sample/config.json"),
+                json!({
+                    "activation_function":"relu", "layer_norm_epsilon":0.001,
+                    "scale_attn_weights":false, "scale_attn_by_inverse_layer_idx":true,
+                    "reorder_and_upcast_attn":true, "add_cross_attention":true,
+                    "tie_word_embeddings":false
+                }),
+            ),
+            (
+                include_str!("../sample/llama/config.json"),
+                json!({"hidden_act":"relu","mlp_bias":true}),
+            ),
+        ] {
+            let config: Value = serde_json::from_str(src).unwrap();
+            for (key, unsupported) in settings.as_object().unwrap() {
+                let mut changed = config.clone();
+                changed[key] = unsupported.clone();
+                assert!(
+                    parse_config(&changed.to_string())
+                        .unwrap_err()
+                        .to_string()
+                        .contains(key)
+                );
+            }
+        }
+    }
 
     #[test]
     fn parse_config_reads_gpt2_fields() {

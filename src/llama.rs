@@ -257,6 +257,9 @@ impl LlamaModel {
             .num_key_value_heads
             .checked_mul(config.head_dim)
             .context("num_key_value_heads * head_dim overflows usize")?;
+        crate::tensors::check_layer_indices(&tensors, "model.layers.", config.num_hidden_layers)?;
+        let qwen3 = config.model_type.as_deref() == Some("qwen3");
+        let first_q_norm = tensors.contains_key("model.layers.0.self_attn.q_norm.weight");
         for layer in 0..config.num_hidden_layers {
             let prefix = format!("model.layers.{layer}");
             let attn = format!("{prefix}.self_attn");
@@ -298,7 +301,7 @@ impl LlamaModel {
             ] {
                 let tensor_name = format!("{attn}.{name}");
                 let present = tensors.contains_key(&tensor_name);
-                if config.model_type.as_deref() == Some("qwen3") {
+                if qwen3 {
                     match config.attention_bias {
                         Some(true) if !present => {
                             bail!(
@@ -317,10 +320,23 @@ impl LlamaModel {
                     expect_shape(&tensors, &tensor_name, &[dim])?;
                 }
             }
-            for name in ["q_norm.weight", "k_norm.weight"] {
-                let tensor_name = format!("{attn}.{name}");
-                if tensors.contains_key(&tensor_name) {
-                    expect_shape(&tensors, &tensor_name, &[config.head_dim])?;
+            let q_norm = format!("{attn}.q_norm.weight");
+            let k_norm = format!("{attn}.k_norm.weight");
+            let normalized = tensors.contains_key(&q_norm);
+            if normalized != tensors.contains_key(&k_norm) {
+                bail!("{attn}: q_norm.weight and k_norm.weight must be present together");
+            }
+            if qwen3 && normalized != first_q_norm {
+                bail!("{attn}: inconsistent query/key normalization across Qwen3 layers");
+            }
+            if normalized {
+                expect_shape(&tensors, &q_norm, &[config.head_dim])?;
+                expect_shape(&tensors, &k_norm, &[config.head_dim])?;
+            }
+            for projection in ["gate_proj", "up_proj", "down_proj"] {
+                let bias = format!("{prefix}.mlp.{projection}.bias");
+                if tensors.contains_key(&bias) {
+                    bail!("unsupported MLP bias {bias}");
                 }
             }
             expect_shape(
@@ -1004,6 +1020,30 @@ mod tests {
         assert!(model.inv_freq.is_empty());
         assert_eq!(model.logits(&[1, 2]).unwrap().len(), 6);
         assert_eq!(model.step(3).unwrap().len(), 6);
+    }
+
+    #[test]
+    fn qwen3_rejects_extra_layers_partial_norms_and_mlp_biases() {
+        let mut config = tiny_config();
+        config.model_type = Some("qwen3".into());
+        LlamaModel::new(config.clone(), tiny_tensors(true)).unwrap();
+        let mut tensors = tiny_tensors(true);
+        tensors.remove("model.layers.1.self_attn.k_norm.weight");
+        assert!(LlamaModel::new(config.clone(), tensors).is_err());
+        let mut tensors = tiny_tensors(true);
+        tensors.remove("model.layers.1.self_attn.q_norm.weight");
+        tensors.remove("model.layers.1.self_attn.k_norm.weight");
+        assert!(LlamaModel::new(config.clone(), tensors).is_err());
+        let mut tensors = tiny_tensors(true);
+        add(
+            &mut tensors,
+            "model.layers.1.mlp.down_proj.bias",
+            vec![8],
+            99,
+        );
+        assert!(LlamaModel::new(config.clone(), tensors).is_err());
+        config.num_hidden_layers = 1;
+        assert!(LlamaModel::new(config, tiny_tensors(true)).is_err());
     }
 
     #[test]

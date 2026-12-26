@@ -24,10 +24,10 @@ use crate::gpt2::{
     LayerCache, attention, block_layer, embedding_rows, validate_attention_layer,
     validate_block_layer,
 };
-use crate::model::{Model, generate as generate_tokens, load_model, validate_generation};
-use crate::sampling::{ensure_finite_logits, read_randoms, read_tokens};
+use crate::model::{Model, load_model, validate_generation};
+use crate::sampling::{Tokens, ensure_finite_logits, read_randoms, read_tokens};
 use crate::tensors::{inspect, load_tensors, tensor};
-use crate::tokenizer::{Profile, Tokenizer};
+use crate::tokenizer::{Profile, TextDecoder, Tokenizer};
 
 fn read_ids(path: &str) -> Result<Vec<usize>> {
     let text = fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
@@ -240,19 +240,12 @@ fn logits(model_path: &str, config_path: &str, ids_path: &str) -> Result<String>
     serde_json::to_string(&scores).context("serializing logits to JSON")
 }
 
-fn generate(
-    model: &mut dyn Model,
-    ids: &[usize],
-    tokens_path: &str,
-    output_vocab: usize,
-) -> Result<Vec<usize>> {
-    let tokens = read_tokens(tokens_path)?;
-    validate_generation(model, ids, &tokens)?;
-    let randoms = match tokens.temperature {
-        Some(_) => read_randoms(tokens.count)?,
-        None => Vec::new(),
-    };
-    generate_tokens(model, ids, &tokens, &randoms, output_vocab)
+fn sampling_inputs(model: &dyn Model, ids: &[usize], tokens: &Tokens) -> Result<Vec<f64>> {
+    validate_generation(model, ids, tokens)?;
+    match tokens.temperature {
+        Some(_) => read_randoms(tokens.count),
+        None => Ok(Vec::new()),
+    }
 }
 
 fn generate_ids(
@@ -265,8 +258,10 @@ fn generate_ids(
     let tensors = load_tensors(model_path)?;
     let mut model = load_model(&config, tensors)?;
     let ids = read_ids(ids_path)?;
+    let tokens = read_tokens(tokens_path)?;
+    let randoms = sampling_inputs(model.as_ref(), &ids, &tokens)?;
     let output_vocab = model.vocab_size();
-    let generated = generate(model.as_mut(), &ids, tokens_path, output_vocab)?;
+    let generated = model::generate(model.as_mut(), &ids, &tokens, &randoms, output_vocab)?;
     serde_json::to_string(&generated).context("serializing generated ids to JSON")
 }
 
@@ -291,6 +286,11 @@ fn generate_text(
     let config = read_config(&format!("{dir}/config.json"))?;
     let mut tokenizer = load_decoder(&format!("{dir}/tokenizer.json"))?;
     tokenizer.literal_specials = literal_specials;
+    let tokens = read_tokens(tokens_path)?;
+    let limit = tokenizer.max_decode_bytes;
+    if tokens.count > limit {
+        bail!("decoded text exceeds {limit} bytes");
+    }
     let expected = match &config {
         ModelConfig::Gpt2(_) => Profile::Gpt2,
         ModelConfig::Llama(c) if c.model_type.as_deref() == Some("llama") => {
@@ -313,8 +313,17 @@ fn generate_text(
             model.vocab_size()
         );
     }
-    let generated = generate(model.as_mut(), &ids, tokens_path, tokenizer.vocab_size())?;
-    tokenizer.decode(&generated)
+    let randoms = sampling_inputs(model.as_ref(), &ids, &tokens)?;
+    let mut decoder = TextDecoder::new(limit);
+    model::generate_into(
+        model.as_mut(),
+        &ids,
+        &tokens,
+        &randoms,
+        tokenizer.vocab_size(),
+        |index, id| decoder.push(tokenizer.piece(id, index)?, tokens.count - index - 1),
+    )?;
+    decoder.finish()
 }
 
 fn bench(model_path: &str, config_path: &str, ids_path: &str, steps: &str) -> Result<String> {
@@ -396,72 +405,48 @@ fn write_text(text: &str) -> Result<()> {
     Ok(())
 }
 
-fn run(args: &[String]) -> Result<()> {
-    let json = match args.get(1).map(String::as_str) {
-        Some("-h" | "--help") => Ok(USAGE.to_owned()),
-        Some("encode") => match &args[2..] {
-            [path, text, options @ ..] => {
-                let literal = literal_specials(options)?;
-                let mut tokenizer = Tokenizer::load(path)?;
-                tokenizer.literal_specials = literal;
-                let ids = tokenizer.encode(text)?;
-                Ok(serde_json::to_string(&ids)?)
-            }
-            _ => Err(anyhow!(USAGE)),
-        },
-        Some("decode") => match &args[2..] {
-            [path, ids] => return write_text(&load_decoder(path)?.decode(&read_ids(ids)?)?),
-            _ => Err(anyhow!(USAGE)),
-        },
-        Some("generate-text") => match &args[2..] {
-            [dir, prompt, tokens, options @ ..] => {
-                let text = generate_text(dir, prompt, tokens, literal_specials(options)?)?;
-                return write_text(&text);
-            }
-            _ => Err(anyhow!(USAGE)),
-        },
-        Some("inspect") => args.get(2).context(USAGE).and_then(|path| inspect(path)),
-        Some("embed") => match (args.get(2), args.get(3)) {
-            (Some(model), Some(ids)) => embed(model, ids),
-            _ => Err(anyhow!(USAGE)),
-        },
-        Some("attn") => match (args.get(2), args.get(3), args.get(4), args.get(5)) {
-            (Some(model), Some(config), Some(layer), Some(input)) => {
-                attn(model, config, layer, input)
-            }
-            _ => Err(anyhow!(USAGE)),
-        },
-        Some("block") => match (args.get(2), args.get(3), args.get(4), args.get(5)) {
-            (Some(model), Some(config), Some(layer), Some(input)) => {
-                block(model, config, layer, input)
-            }
-            _ => Err(anyhow!(USAGE)),
-        },
-        Some("logits") => match (args.get(2), args.get(3), args.get(4)) {
-            (Some(model), Some(config), Some(ids)) => logits(model, config, ids),
-            _ => Err(anyhow!(USAGE)),
-        },
-        Some("bench") => match &args[2..] {
-            [model, config, ids, steps] => bench(model, config, ids, steps),
-            _ => Err(anyhow!(USAGE)),
-        },
-        Some("generate") => match (args.get(2), args.get(3), args.get(4), args.get(5)) {
-            (Some(model), Some(config), Some(ids), Some(tokens)) => {
-                generate_ids(model, config, ids, tokens)
-            }
-            _ => Err(anyhow!(USAGE)),
-        },
-        Some(other) => Err(anyhow!("unknown command {other}")),
-        None => Err(anyhow!(USAGE)),
-    }?;
-    println!("{json}");
+fn run() -> Result<()> {
+    let args = env::args_os()
+        .skip(1)
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|_| anyhow!("command arguments must be valid Unicode"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let (command, args) = args.split_first().context(USAGE)?;
+    let json = match (command.as_str(), args) {
+        ("-h" | "--help", []) => USAGE.to_owned(),
+        ("encode", [path, text, options @ ..]) => {
+            let literal = literal_specials(options)?;
+            let mut tokenizer = Tokenizer::load(path)?;
+            tokenizer.literal_specials = literal;
+            serde_json::to_string(&tokenizer.encode(text)?)?
+        }
+        ("decode", [path, ids]) => {
+            return write_text(&load_decoder(path)?.decode(&read_ids(ids)?)?);
+        }
+        ("generate-text", [dir, prompt, tokens, options @ ..]) => {
+            let text = generate_text(dir, prompt, tokens, literal_specials(options)?)?;
+            return write_text(&text);
+        }
+        ("inspect", [path]) => inspect(path)?,
+        ("embed", [model, ids]) => embed(model, ids)?,
+        ("attn", [model, config, layer, input]) => attn(model, config, layer, input)?,
+        ("block", [model, config, layer, input]) => block(model, config, layer, input)?,
+        ("logits", [model, config, ids]) => logits(model, config, ids)?,
+        ("bench", [model, config, ids, steps]) => bench(model, config, ids, steps)?,
+        ("generate", [model, config, ids, tokens]) => generate_ids(model, config, ids, tokens)?,
+        _ => bail!("unknown command or invalid arguments for {command:?}\n{USAGE}"),
+    };
+    let mut out = io::stdout().lock();
+    writeln!(out, "{json}")?;
+    out.flush()?;
     Ok(())
 }
 
 fn main() {
-    let args: Vec<String> = env::args().collect();
-    if let Err(error) = run(&args) {
-        eprintln!("{error:#}");
+    if let Err(error) = run() {
+        let _ = writeln!(io::stderr().lock(), "{error:#}");
         process::exit(1);
     }
 }

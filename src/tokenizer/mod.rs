@@ -210,44 +210,103 @@ impl Tokenizer {
         Ok(())
     }
 
+    pub fn piece(&self, id: usize, index: usize) -> Result<&[u8]> {
+        self.pieces
+            .get(id)
+            .map(Vec::as_slice)
+            .with_context(|| format!("unknown token ID {id} at index {index}"))
+    }
+
     pub fn decode(&self, ids: &[usize]) -> Result<String> {
         let mut bytes = Vec::new();
         let limit = self.max_decode_bytes;
-        bytes.try_reserve(ids.len().saturating_mul(4).min(limit))?;
+        bytes.try_reserve(ids.len().saturating_mul(5).min(limit))?;
         for (index, &id) in ids.iter().enumerate() {
-            let piece = self
-                .pieces
-                .get(id)
-                .with_context(|| format!("unknown token ID {id} at index {index}"))?;
+            let piece = self.piece(id, index)?;
             ensure!(
                 piece.len() <= limit - bytes.len(),
                 "decoded text exceeds {limit} bytes"
             );
             bytes.try_reserve(piece.len())?;
-            bytes.extend_from_slice(piece);
+            bytes.extend(piece.iter().copied());
         }
         match String::from_utf8(bytes) {
             Ok(text) => Ok(text),
             Err(error) => {
-                // Incomplete or invalid sequences can expand to three UTF-8 bytes each.
-                let mut text = String::new();
-                for chunk in error.as_bytes().utf8_chunks() {
-                    let replacement = if chunk.invalid().is_empty() {
-                        ""
-                    } else {
-                        "\u{fffd}"
-                    };
-                    let len = chunk.valid().len() + replacement.len();
-                    ensure!(
-                        len <= limit - text.len(),
-                        "decoded text exceeds {limit} bytes"
-                    );
-                    text.try_reserve(len)?;
-                    text.push_str(chunk.valid());
-                    text.push_str(replacement);
-                }
-                Ok(text)
+                let mut decoder = TextDecoder::new(limit);
+                decoder.push(error.as_bytes(), 0)?;
+                decoder.finish()
             }
         }
+    }
+}
+
+pub struct TextDecoder {
+    limit: usize,
+    text: String,
+    pending: Vec<u8>,
+}
+
+impl TextDecoder {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            text: String::new(),
+            pending: Vec::new(),
+        }
+    }
+
+    pub fn push(&mut self, piece: &[u8], remaining: usize) -> Result<()> {
+        let limit = self.limit;
+        // Every remaining token needs at least one byte, even across UTF-8 boundaries.
+        let available = (limit - self.text.len()).saturating_sub(remaining);
+        ensure!(
+            piece.len() + self.pending.len() <= available,
+            "decoded text exceeds {limit} bytes"
+        );
+        let mut joined;
+        let bytes = if self.pending.is_empty() {
+            piece
+        } else {
+            joined = std::mem::take(&mut self.pending);
+            joined.try_reserve(piece.len())?;
+            joined.extend_from_slice(piece);
+            &joined
+        };
+        let mut left = bytes.len();
+        for chunk in bytes.utf8_chunks() {
+            let invalid = chunk.invalid();
+            left -= chunk.valid().len() + invalid.len();
+            self.text.try_reserve(chunk.valid().len())?;
+            self.text.push_str(chunk.valid());
+            if invalid.is_empty() {
+                continue;
+            }
+            // Only an incomplete sequence at the end can be completed by a later token.
+            if left == 0 && std::str::from_utf8(invalid).is_err_and(|e| e.error_len().is_none()) {
+                self.pending.extend_from_slice(invalid);
+                break;
+            }
+            ensure!(
+                3 + left <= (limit - self.text.len()).saturating_sub(remaining),
+                "decoded text exceeds {limit} bytes"
+            );
+            self.text.try_reserve(3)?;
+            self.text.push('\u{fffd}');
+        }
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<String> {
+        if !self.pending.is_empty() {
+            ensure!(
+                self.limit - self.text.len() >= 3,
+                "decoded text exceeds {} bytes",
+                self.limit
+            );
+            self.text.try_reserve(3)?;
+            self.text.push('\u{fffd}');
+        }
+        Ok(self.text)
     }
 }
