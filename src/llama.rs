@@ -44,6 +44,19 @@ fn rms_norm(values: &[f32], weight: &[f32], eps: f32) -> Result<Vec<f32>> {
     Ok(output)
 }
 
+fn build_inv_freq(head_dim: usize, rope_theta: f32) -> Result<Vec<f32>> {
+    let rope_dims = head_dim / 2;
+    let mut inv_freq = Vec::new();
+    inv_freq.try_reserve_exact(rope_dims).map_err(|error| {
+        anyhow!("cannot allocate {rope_dims} RoPE frequencies for head_dim {head_dim}: {error}")
+    })?;
+    for i in 0..rope_dims {
+        let exponent = (2 * i) as f32 / head_dim as f32;
+        inv_freq.push(1.0 / rope_theta.powf(exponent));
+    }
+    Ok(inv_freq)
+}
+
 fn rope_rotation(position: usize, inv_freq: &[f32]) -> Vec<(f32, f32)> {
     inv_freq
         .iter()
@@ -327,18 +340,11 @@ impl LlamaModel {
             )?;
         }
         expect_shape(&tensors, "model.norm.weight", &[config.hidden_size])?;
-        let rope_dims = config.head_dim / 2;
-        let mut inv_freq = Vec::new();
-        inv_freq.try_reserve_exact(rope_dims).map_err(|error| {
-            anyhow!(
-                "cannot allocate {rope_dims} RoPE frequencies for head_dim {}: {error}",
-                config.head_dim
-            )
-        })?;
-        for i in 0..rope_dims {
-            let exponent = (2 * i) as f32 / config.head_dim as f32;
-            inv_freq.push(1.0 / config.rope_theta.powf(exponent));
-        }
+        let inv_freq = if config.num_hidden_layers == 0 {
+            Vec::new()
+        } else {
+            build_inv_freq(config.head_dim, config.rope_theta)?
+        };
         let max_positions = config.max_position_embeddings.unwrap_or(usize::MAX);
         Ok(Self {
             config,
@@ -385,10 +391,14 @@ impl LlamaModel {
     }
 
     fn forward_rows(&mut self, mut rows: Vec<Vec<f32>>, positions: &[usize]) -> Result<Vec<f32>> {
-        let rotations: Vec<Vec<(f32, f32)>> = positions
-            .iter()
-            .map(|&position| rope_rotation(position, &self.inv_freq))
-            .collect();
+        let rotations: Vec<Vec<(f32, f32)>> = if self.caches.is_empty() {
+            Vec::new()
+        } else {
+            positions
+                .iter()
+                .map(|&position| rope_rotation(position, &self.inv_freq))
+                .collect()
+        };
         for (layer, cache) in self.caches.iter_mut().enumerate() {
             rows = layer_forward(&rows, &rotations, layer, &self.config, &self.tensors, cache)?;
         }
@@ -406,10 +416,10 @@ impl Model for LlamaModel {
     }
 
     fn logits(&mut self, ids: &[usize]) -> Result<Vec<f32>> {
+        self.next_position = None;
         if ids.is_empty() {
             bail!("ids.json must contain at least one token");
         }
-        self.next_position = None;
         if ids.len() > self.max_positions {
             bail!(
                 "prompt has {} tokens but the model supports at most {} positions",
@@ -734,6 +744,16 @@ mod tests {
     }
 
     #[test]
+    fn llama_model_failed_empty_prompt_clears_state() {
+        let mut model = tiny_llama(false);
+        let _ = model.logits(&[1, 2]).unwrap();
+        let error = model.logits(&[]).unwrap_err().to_string();
+        assert!(error.contains("at least one token"), "{error}");
+        let error = model.step(3).unwrap_err().to_string();
+        assert!(error.contains("prior logits call"), "{error}");
+    }
+
+    #[test]
     fn llama_model_generates_greedy_tokens() {
         let mut llama = tiny_llama(false);
         let tokens = parse_tokens(r#"{"count": 3}"#).unwrap();
@@ -918,15 +938,23 @@ mod tests {
     }
 
     #[test]
-    fn llama_model_rejects_unallocatable_rope() {
+    fn llama_rope_frequencies_reject_unallocatable_head_dim() {
+        let error = build_inv_freq(usize::MAX - 1, 10_000.0)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("RoPE frequencies"), "{error}");
+    }
+
+    #[test]
+    fn zero_layer_llama_skips_rope_allocations() {
         let config = LlamaConfig {
             hidden_size: 8,
             num_attention_heads: 1,
             num_key_value_heads: 1,
             num_hidden_layers: 0,
             intermediate_size: 4,
-            vocab_size: None,
-            max_position_embeddings: None,
+            vocab_size: Some(6),
+            max_position_embeddings: Some(128),
             head_dim: usize::MAX - 1,
             rms_norm_eps: 1e-5,
             rope_theta: 10_000.0,
@@ -937,11 +965,10 @@ mod tests {
         let mut tensors = HashMap::new();
         add(&mut tensors, "model.embed_tokens.weight", vec![6, 8], 1);
         add(&mut tensors, "model.norm.weight", vec![8], 2);
-        let error = LlamaModel::new(config, tensors)
-            .err()
-            .expect("unallocatable RoPE frequencies should fail")
-            .to_string();
-        assert!(error.contains("RoPE frequencies"), "{error}");
+        let mut model = LlamaModel::new(config, tensors).unwrap();
+        assert!(model.inv_freq.is_empty());
+        assert_eq!(model.logits(&[1, 2]).unwrap().len(), 6);
+        assert_eq!(model.step(3).unwrap().len(), 6);
     }
 
     #[test]

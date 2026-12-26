@@ -178,7 +178,8 @@ src/
 - safetensors headers are validated before any tensor is decoded: duplicate
   names, duplicate descriptor fields, non-string or duplicate metadata,
   overlapping ranges, gaps, trailing bytes, and shape/length mismatches are
-  rejected.
+  rejected. `I32` tensors retain their original integers for `inspect` and
+  convert to `f32` lazily only when inference reads their values.
 - The dot product accumulates eight lanes so the compiler vectorizes it;
   decoding stays single-threaded because the matvecs are memory-bandwidth
   bound (threading the vocabulary projection measured no gain). Vocabulary
@@ -191,7 +192,7 @@ src/
 
 ## Tests
 
-`cargo test` runs 149 unit tests across the modules — safetensors parsing
+`cargo test` runs 154 unit tests across the modules — safetensors parsing
 (dtypes, alignment, duplicate keys/fields, metadata, range coverage, shape
 and bounds handling), math kernels, sampling (including large uniform
 vocabularies), config detection/validation for both families, GPT-2 and
@@ -241,10 +242,10 @@ Qwen3 samples checked.
 - Supports GPT-2 and dense Llama/Qwen-family decoders that follow the Hugging
   Face layout above. Mixture-of-experts checkpoints, Mistral, unsupported
   `model_type` values, and non-default RoPE variants are rejected with explicit
-  errors. `partial_rotary_factor` is parsed and validated as `f64` before any
-  narrowing: exactly `1.0` is accepted at the top level or inside
-  `rope_parameters`/`rope_scaling`; partial, non-positive, out-of-range, and
-  non-finite values are rejected. For Qwen configs, an explicitly validated
+  errors. `partial_rotary_factor` is parsed with exact JSON float round-tripping
+  and validated as `f64` before any narrowing: exactly `1.0` is accepted at the
+  top level or inside `rope_parameters`/`rope_scaling`; partial, non-positive,
+  out-of-range, and non-finite values are rejected. For Qwen configs, an explicitly validated
   `layer_types` array containing only `full_attention` is accepted even with
   `use_sliding_window: true` (no layer uses a sliding window); `sliding_attention`
   layers and active sliding-window configs without an all-full-attention

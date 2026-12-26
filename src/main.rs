@@ -39,8 +39,12 @@ fn ensure_finite_rows(label: &str, rows: &[Vec<f32>]) -> Result<()> {
 
 fn read_rows(path: &str) -> Result<Vec<Vec<f32>>> {
     let text = fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
-    let rows: Vec<Vec<f32>> =
+    let rows: Vec<Vec<f64>> =
         serde_json::from_str(&text).context("input.json must be an array of rows")?;
+    let rows: Vec<Vec<f32>> = rows
+        .into_iter()
+        .map(|row| row.into_iter().map(|value| value as f32).collect())
+        .collect();
     ensure_finite_rows("input.json", &rows)?;
     Ok(rows)
 }

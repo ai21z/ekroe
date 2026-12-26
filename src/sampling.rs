@@ -112,12 +112,12 @@ pub fn sample_token(scores: &[f32], temperature: f64, top_p: f64, r: f64) -> Res
         .iter()
         .map(|&score| ((score as f64 - max) / temperature).exp())
         .collect();
-    let total: f64 = weights.iter().sum();
     let mut order: Vec<usize> = (0..weights.len()).collect();
     order.sort_by(|&a, &b| weights[b].total_cmp(&weights[a]).then(a.cmp(&b)));
     let (kept_len, kept_mass) = if top_p >= 1.0 {
         (order.len(), order.iter().map(|&id| weights[id]).sum())
     } else {
+        let total: f64 = weights.iter().sum();
         let mut mass = 0.0f64;
         let mut kept_len = 0usize;
         for &id in &order {

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
@@ -14,6 +14,10 @@ pub enum Storage {
         offset: usize,
         len: usize,
     },
+    I32 {
+        integers: Vec<i32>,
+        floats: OnceLock<Vec<f32>>,
+    },
 }
 
 impl fmt::Debug for Storage {
@@ -25,6 +29,11 @@ impl fmt::Debug for Storage {
                 .field("bytes_len", &bytes.len())
                 .field("offset", offset)
                 .field("len", len)
+                .finish(),
+            Self::I32 { integers, floats } => f
+                .debug_struct("I32")
+                .field("len", &integers.len())
+                .field("floats_initialized", &floats.get().is_some())
                 .finish(),
         }
     }
@@ -47,6 +56,25 @@ impl Tensor {
                     .context("tensor data is out of bounds")?;
                 bytemuck::try_cast_slice(slice)
                     .map_err(|error| anyhow!("tensor data cannot be read as f32: {error}"))
+            }
+            Storage::I32 { integers, floats } => Ok(floats
+                .get_or_init(|| integers.iter().map(|&value| value as f32).collect())
+                .as_slice()),
+        }
+    }
+
+    fn inspect_preview(&self, count: usize) -> Result<Vec<serde_json::Value>> {
+        match &self.storage {
+            Storage::I32 { integers, .. } => Ok(integers[..integers.len().min(count)]
+                .iter()
+                .map(|&value| serde_json::json!(value))
+                .collect()),
+            _ => {
+                let values = self.values()?;
+                Ok(values[..values.len().min(count)]
+                    .iter()
+                    .map(|&value| inspect_value(value))
+                    .collect())
             }
         }
     }
@@ -316,14 +344,15 @@ pub fn parse_tensors(file: Arc<Vec<u8>>) -> Result<HashMap<String, Tensor>> {
                     )
                 }
             }
-            "I32" => Storage::Owned(
-                bytes
+            "I32" => Storage::I32 {
+                integers: bytes
                     .as_chunks::<4>()
                     .0
                     .iter()
-                    .map(|chunk| (u32::from_le_bytes(*chunk) as i32) as f32)
+                    .map(|chunk| i32::from_le_bytes(*chunk))
                     .collect(),
-            ),
+                floats: OnceLock::new(),
+            },
             "F16" => Storage::Owned(
                 bytes
                     .as_chunks::<2>()
@@ -428,11 +457,7 @@ pub fn inspect(path: &str) -> Result<String> {
     let summaries = entries
         .into_iter()
         .map(|(name, tensor)| -> Result<serde_json::Value> {
-            let values = tensor.values()?;
-            let first: Vec<serde_json::Value> = values[..values.len().min(4)]
-                .iter()
-                .map(|&value| inspect_value(value))
-                .collect();
+            let first = tensor.inspect_preview(4)?;
             Ok(serde_json::json!({
                 "name": name,
                 "dtype": tensor.dtype,
@@ -594,7 +619,15 @@ mod tests {
         assert_eq!(row(weights, 1).unwrap(), &[3.0, 4.0]);
         let ids = tensors.get("ids").unwrap();
         assert_eq!(ids.dtype, "I32");
+        assert!(matches!(
+            &ids.storage,
+            Storage::I32 { floats, .. } if floats.get().is_none()
+        ));
         assert_eq!(row(ids, 0).unwrap(), &[1.0, -2.0, 3.0]);
+        assert!(matches!(
+            &ids.storage,
+            Storage::I32 { floats, .. } if floats.get().is_some()
+        ));
     }
 
     #[test]
@@ -896,6 +929,35 @@ mod tests {
         let error = parse_tensors(Arc::new(safetensors_bytes(header, &[0u8; 4]))).unwrap_err();
         let error = format!("{error:#}");
         assert!(error.contains("__metadata__"), "{error}");
+    }
+
+    #[test]
+    fn inspect_preserves_exact_i32_values() {
+        let values = [16_777_217i32, i32::MAX, -2_147_483_647, -16_777_217];
+        let mut data = Vec::new();
+        for value in values {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        let header = serde_json::json!({
+            "ids": {"dtype": "I32", "shape": [4], "data_offsets": [0, 16]},
+        });
+        let path = std::env::temp_dir().join(format!(
+            "gpt2-inference-engine-inspect-i32-{}.safetensors",
+            std::process::id()
+        ));
+        std::fs::write(&path, safetensors_bytes(header, &data)).unwrap();
+        let output = inspect(path.to_str().unwrap()).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let parsed: serde_json::Value = serde_json::from_str(&output).unwrap();
+        let first = parsed[0]["first"].as_array().unwrap();
+        let reported: Vec<i64> = first.iter().map(|value| value.as_i64().unwrap()).collect();
+        assert_eq!(
+            reported,
+            values
+                .iter()
+                .map(|&value| i64::from(value))
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

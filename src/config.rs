@@ -767,6 +767,35 @@ mod tests {
     }
 
     #[test]
+    fn parse_config_roundtrips_partial_rotary_factor_precision() {
+        for value in ["0.9999999999999999", "1.0000000000000002"] {
+            let text = format!(
+                r#"{{"hidden_size": 8, "num_attention_heads": 4, "num_hidden_layers": 1, "intermediate_size": 4, "partial_rotary_factor": {value}}}"#
+            );
+            let error = parse_config(&text).unwrap_err().to_string();
+            assert!(
+                error.contains("partial_rotary_factor") && error.contains(value),
+                "{error}"
+            );
+            for field in ["rope_parameters", "rope_scaling"] {
+                let source = format!("{field}.partial_rotary_factor");
+                let text = format!(
+                    r#"{{"hidden_size": 8, "num_attention_heads": 4, "num_hidden_layers": 1, "intermediate_size": 4, "{field}": {{"partial_rotary_factor": {value}}}}}"#
+                );
+                let error = parse_config(&text).unwrap_err().to_string();
+                assert!(error.contains(&source) && error.contains(value), "{error}");
+            }
+        }
+        for text in [
+            r#"{"hidden_size": 8, "num_attention_heads": 4, "num_hidden_layers": 1, "intermediate_size": 4, "partial_rotary_factor": 1.0}"#,
+            r#"{"hidden_size": 8, "num_attention_heads": 4, "num_hidden_layers": 1, "intermediate_size": 4, "rope_parameters": {"partial_rotary_factor": 1.0}}"#,
+            r#"{"hidden_size": 8, "num_attention_heads": 4, "num_hidden_layers": 1, "intermediate_size": 4, "rope_scaling": {"partial_rotary_factor": 1.0}}"#,
+        ] {
+            assert!(parse_config(text).is_ok(), "{text}");
+        }
+    }
+
+    #[test]
     fn parse_config_rejects_conflicting_or_malformed_nested_rope_theta() {
         let text = r#"{"hidden_size": 8, "num_attention_heads": 4, "num_hidden_layers": 1, "intermediate_size": 4, "rope_theta": 10000, "rope_parameters": {"rope_type": "default", "rope_theta": 64}}"#;
         let error = parse_config(text).unwrap_err().to_string();
