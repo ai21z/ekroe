@@ -19,11 +19,42 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     total
 }
 
-pub fn softmax(scores: &[f32]) -> Vec<f32> {
-    let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let exps: Vec<f32> = scores.iter().map(|score| (score - max).exp()).collect();
-    let total: f32 = exps.iter().sum();
-    exps.into_iter().map(|exp| exp / total).collect()
+pub fn dot_rows(input: &[f32], weight: &Tensor) -> Result<Vec<f32>> {
+    let [rows, columns] = weight.shape.as_slice() else {
+        bail!("weight must have shape [rows, columns]");
+    };
+    let rows = usize::try_from(*rows).context("row count does not fit in usize")?;
+    let columns = usize::try_from(*columns).context("column count does not fit in usize")?;
+    if input.len() != columns {
+        bail!("row has {} numbers, weight expects {columns}", input.len());
+    }
+    if columns == 0 {
+        bail!("weight must have a positive column count");
+    }
+    let values = weight.values()?;
+    if values.len()
+        != rows
+            .checked_mul(columns)
+            .context("weight shape is too large")?
+    {
+        bail!("weight data does not match its shape");
+    }
+    let mut output = Vec::with_capacity(rows);
+    for weight_row in values.chunks_exact(columns) {
+        output.push(dot(input, weight_row));
+    }
+    Ok(output)
+}
+
+pub fn softmax_in_place(weights: &mut [f32]) {
+    let max = weights.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    for weight in weights.iter_mut() {
+        *weight = (*weight - max).exp();
+    }
+    let total: f32 = weights.iter().sum();
+    for weight in weights.iter_mut() {
+        *weight /= total;
+    }
 }
 
 pub fn silu(x: f32) -> f32 {
@@ -103,6 +134,12 @@ mod tests {
 
     use crate::tensors::test_tensor as tensor;
 
+    fn softmax(scores: &[f32]) -> Vec<f32> {
+        let mut weights = scores.to_vec();
+        softmax_in_place(&mut weights);
+        weights
+    }
+
     #[test]
     fn dot_multiplies_and_sums() {
         assert_eq!(dot(&[1.0, 2.0], &[3.0, 4.0]), 11.0);
@@ -114,6 +151,18 @@ mod tests {
         let b: Vec<f32> = (0..17).map(|i| (17 - i) as f32).collect();
         let expected: f32 = a.iter().zip(&b).map(|(x, y)| x * y).sum();
         assert!((dot(&a, &b) - expected).abs() < 1e-3);
+    }
+
+    #[test]
+    fn dot_rows_matches_row_dots() {
+        let weight = tensor(vec![2, 2], vec![1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(dot_rows(&[1.0, 0.5], &weight).unwrap(), vec![2.0, 5.0]);
+        let error = dot_rows(&[1.0], &weight).unwrap_err().to_string();
+        assert!(error.contains("weight expects 2"), "{error}");
+        let error = dot_rows(&[1.0, 0.5], &tensor(vec![2, 2], vec![1.0]))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("does not match its shape"), "{error}");
     }
 
     #[test]

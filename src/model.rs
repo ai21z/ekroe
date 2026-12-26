@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 use crate::config::ModelConfig;
 use crate::gpt2::Gpt2Model;
 use crate::llama::LlamaModel;
-use crate::sampling::{Tokens, argmax, ensure_finite_logits, sample_token};
+use crate::sampling::{Tokens, argmax, sample_token};
 use crate::tensors::Tensor;
 
 pub trait Model {
@@ -74,7 +74,6 @@ pub fn generate(
         return Ok(Vec::new());
     }
     let mut logits = model.logits(ids)?;
-    ensure_finite_logits(&logits)?;
     let mut generated = Vec::with_capacity(tokens.count.min(1024));
     for step in 0..tokens.count {
         let best = match tokens.temperature {
@@ -92,7 +91,6 @@ pub fn generate(
             break;
         }
         logits = model.step(best)?;
-        ensure_finite_logits(&logits)?;
     }
     Ok(generated)
 }
@@ -215,6 +213,19 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("at least one token"), "{error}");
+    }
+
+    #[test]
+    fn generate_rejects_non_finite_model_logits() {
+        let mut model = stub(vec![0.0, f32::NAN, 1.0]);
+        let tokens = parse_tokens(r#"{"count": 1}"#).unwrap();
+        let error = generate(&mut model, &[0], &tokens, &[])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("non-finite logit") && error.contains("index 1"),
+            "{error}"
+        );
     }
 
     #[test]

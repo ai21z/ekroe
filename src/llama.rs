@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::config::LlamaConfig;
-use crate::math::{dot, linear_transposed, silu, softmax};
+use crate::math::{dot, dot_rows, linear_transposed, silu, softmax_in_place};
 use crate::model::Model;
 use crate::tensors::{Tensor, columns, expect_shape, row, row_count, tensor};
 
@@ -22,7 +22,7 @@ impl LlamaLayerCache {
     }
 }
 
-fn rms_norm(values: &[f32], weight: &[f32], eps: f32) -> Result<Vec<f32>> {
+fn rms_norm_in_place(values: &mut [f32], weight: &[f32], eps: f32) -> Result<()> {
     if values.len() != weight.len() {
         bail!(
             "rms norm expects {} weights, got {}",
@@ -32,18 +32,32 @@ fn rms_norm(values: &[f32], weight: &[f32], eps: f32) -> Result<Vec<f32>> {
     }
     let mean_square = values.iter().map(|x| x * x).sum::<f32>() / values.len() as f32;
     let denom = (mean_square + eps).sqrt();
-    Ok(values
-        .iter()
-        .zip(weight)
-        .map(|(x, &w)| x / denom * w)
-        .collect())
+    for (value, &weight) in values.iter_mut().zip(weight) {
+        *value = *value / denom * weight;
+    }
+    Ok(())
 }
 
-fn apply_rope(values: &mut [f32], position: usize, inv_freq: &[f32]) {
+fn rms_norm(values: &[f32], weight: &[f32], eps: f32) -> Result<Vec<f32>> {
+    let mut output = values.to_vec();
+    rms_norm_in_place(&mut output, weight, eps)?;
+    Ok(output)
+}
+
+fn rope_rotation(position: usize, inv_freq: &[f32]) -> Vec<(f32, f32)> {
+    inv_freq
+        .iter()
+        .map(|&freq| {
+            let angle = position as f32 * freq;
+            let (sin, cos) = angle.sin_cos();
+            (cos, sin)
+        })
+        .collect()
+}
+
+fn apply_rope(values: &mut [f32], rotation: &[(f32, f32)]) {
     let half = values.len() / 2;
-    for (j, &freq) in inv_freq.iter().enumerate().take(half) {
-        let angle = position as f32 * freq;
-        let (sin, cos) = angle.sin_cos();
+    for (j, &(cos, sin)) in rotation.iter().enumerate().take(half) {
         let first = values[j];
         let second = values[j + half];
         values[j] = first * cos - second * sin;
@@ -53,11 +67,10 @@ fn apply_rope(values: &mut [f32], position: usize, inv_freq: &[f32]) {
 
 fn layer_forward(
     rows: &[Vec<f32>],
-    positions: &[usize],
+    rotations: &[Vec<(f32, f32)>],
     layer: usize,
     config: &LlamaConfig,
     tensors: &HashMap<String, Tensor>,
-    inv_freq: &[f32],
     cache: &mut LlamaLayerCache,
 ) -> Result<Vec<Vec<f32>>> {
     let prefix = format!("model.layers.{layer}");
@@ -93,7 +106,8 @@ fn layer_forward(
     let group = n_heads / n_kv;
     let scale = (head_dim as f32).sqrt();
     let mut outputs = Vec::with_capacity(rows.len());
-    for (row_values, &position) in rows.iter().zip(positions) {
+    let mut scores = Vec::new();
+    for (row_values, rotation) in rows.iter().zip(rotations) {
         let normed = rms_norm(row_values, ln1_values, config.rms_norm_eps)?;
         let mut q = linear_transposed(&normed, q_proj, q_bias)?;
         let mut k = linear_transposed(&normed, k_proj, k_bias)?;
@@ -101,26 +115,30 @@ fn layer_forward(
         if let Some(weights) = q_norm_values {
             for head in 0..n_heads {
                 let start = head * head_dim;
-                let normalized =
-                    rms_norm(&q[start..start + head_dim], weights, config.rms_norm_eps)?;
-                q[start..start + head_dim].copy_from_slice(&normalized);
+                rms_norm_in_place(
+                    &mut q[start..start + head_dim],
+                    weights,
+                    config.rms_norm_eps,
+                )?;
             }
         }
         if let Some(weights) = k_norm_values {
             for head in 0..n_kv {
                 let start = head * head_dim;
-                let normalized =
-                    rms_norm(&k[start..start + head_dim], weights, config.rms_norm_eps)?;
-                k[start..start + head_dim].copy_from_slice(&normalized);
+                rms_norm_in_place(
+                    &mut k[start..start + head_dim],
+                    weights,
+                    config.rms_norm_eps,
+                )?;
             }
         }
         for head in 0..n_heads {
             let start = head * head_dim;
-            apply_rope(&mut q[start..start + head_dim], position, inv_freq);
+            apply_rope(&mut q[start..start + head_dim], rotation);
         }
         for head in 0..n_kv {
             let start = head * head_dim;
-            apply_rope(&mut k[start..start + head_dim], position, inv_freq);
+            apply_rope(&mut k[start..start + head_dim], rotation);
         }
         for kv_head in 0..n_kv {
             let start = kv_head * head_dim;
@@ -132,13 +150,15 @@ fn layer_forward(
             let start = head * head_dim;
             let q_head = &q[start..start + head_dim];
             let kv_head = head / group;
-            let scores: Vec<f32> = cache.keys[kv_head]
-                .chunks_exact(head_dim)
-                .map(|key| dot(q_head, key) / scale)
-                .collect();
-            let weights = softmax(&scores);
+            scores.clear();
+            scores.extend(
+                cache.keys[kv_head]
+                    .chunks_exact(head_dim)
+                    .map(|key| dot(q_head, key) / scale),
+            );
+            softmax_in_place(&mut scores);
             let mixed_head = &mut mixed[start..start + head_dim];
-            for (weight, value) in weights
+            for (weight, value) in scores
                 .iter()
                 .zip(cache.values[kv_head].chunks_exact(head_dim))
             {
@@ -361,25 +381,16 @@ impl LlamaModel {
         } else {
             tensor(&self.tensors, "lm_head.weight")?
         };
-        let vocabulary = row_count(head)?;
-        let mut logits = Vec::with_capacity(vocabulary);
-        for token in 0..vocabulary {
-            logits.push(dot(&normalized, row(head, token)?));
-        }
-        Ok(logits)
+        dot_rows(&normalized, head)
     }
 
     fn forward_rows(&mut self, mut rows: Vec<Vec<f32>>, positions: &[usize]) -> Result<Vec<f32>> {
+        let rotations: Vec<Vec<(f32, f32)>> = positions
+            .iter()
+            .map(|&position| rope_rotation(position, &self.inv_freq))
+            .collect();
         for (layer, cache) in self.caches.iter_mut().enumerate() {
-            rows = layer_forward(
-                &rows,
-                positions,
-                layer,
-                &self.config,
-                &self.tensors,
-                &self.inv_freq,
-                cache,
-            )?;
+            rows = layer_forward(&rows, &rotations, layer, &self.config, &self.tensors, cache)?;
         }
         self.logits_from_rows(&rows)
     }
@@ -626,11 +637,13 @@ mod tests {
     #[test]
     fn apply_rope_rotates_pairs_by_position() {
         let mut values = [1.0f32, 0.0];
-        apply_rope(&mut values, 1, &[1.0]);
+        let rotation = rope_rotation(1, &[1.0]);
+        apply_rope(&mut values, &rotation);
         assert!((values[0] - 1.0f32.cos()).abs() < 1e-6);
         assert!((values[1] - 1.0f32.sin()).abs() < 1e-6);
         let mut untouched = [0.3f32, -0.7];
-        apply_rope(&mut untouched, 0, &[1.0]);
+        let rotation = rope_rotation(0, &[1.0]);
+        apply_rope(&mut untouched, &rotation);
         assert_eq!(untouched, [0.3, -0.7]);
     }
 
@@ -638,7 +651,8 @@ mod tests {
     fn apply_rope_uses_half_split_pairs() {
         let mut values = [1.0f32, 2.0, 3.0, 4.0];
         let freqs = [1.0f32, 0.5];
-        apply_rope(&mut values, 1, &freqs);
+        let rotation = rope_rotation(1, &freqs);
+        apply_rope(&mut values, &rotation);
         let expected = [
             1.0 * 1.0f32.cos() - 3.0 * 1.0f32.sin(),
             2.0 * 0.5f32.cos() - 4.0 * 0.5f32.sin(),
@@ -654,7 +668,8 @@ mod tests {
     fn apply_rope_preserves_norm() {
         let mut values = [0.5f32, -0.25, 0.75, 0.1];
         let before: f32 = values.iter().map(|x| x * x).sum();
-        apply_rope(&mut values, 7, &[0.5, 0.25]);
+        let rotation = rope_rotation(7, &[0.5, 0.25]);
+        apply_rope(&mut values, &rotation);
         let after: f32 = values.iter().map(|x| x * x).sum();
         assert!((before - after).abs() < 1e-5, "{before} != {after}");
     }

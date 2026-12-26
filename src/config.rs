@@ -73,7 +73,7 @@ struct RawLlamaConfig {
     #[serde(default)]
     rope_type: Option<String>,
     #[serde(default)]
-    partial_rotary_factor: Option<f32>,
+    partial_rotary_factor: Option<f64>,
     #[serde(default)]
     rope_scaling: Option<serde_json::Value>,
     #[serde(default)]
@@ -205,6 +205,7 @@ fn reject_sliding_window(value: &serde_json::Value, model_type: Option<&str>) ->
             format!("config.json: sliding_window must be a non-negative integer, got {value}")
         })?),
     };
+    let mut all_full_attention_layers = false;
     if let Some(layer_types) = object.get("layer_types")
         && !layer_types.is_null()
     {
@@ -239,8 +240,9 @@ fn reject_sliding_window(value: &serde_json::Value, model_type: Option<&str>) ->
                 other => bail!("config.json: unsupported layer_types[{index}] value {other:?}"),
             }
         }
+        all_full_attention_layers = true;
     }
-    if explicit_switch == Some(true) {
+    if explicit_switch == Some(true) && !(is_qwen_family && all_full_attention_layers) {
         bail!("config.json: sliding-window attention is not supported");
     }
     if explicit_switch.is_none()
@@ -333,8 +335,11 @@ fn resolve_llama(raw: RawLlamaConfig, model_type: Option<&str>) -> Result<LlamaC
     })
 }
 
-fn validate_partial_rotary_factor(factor: f32, source: &str) -> Result<()> {
-    if !factor.is_finite() || factor <= 0.0 || factor > 1.0 {
+fn validate_partial_rotary_factor(factor: f64, source: &str) -> Result<()> {
+    if !factor.is_finite() {
+        bail!("config.json: {source} must be finite, got {factor}");
+    }
+    if factor <= 0.0 || factor > 1.0 {
         bail!("config.json: {source} must be in (0, 1], got {factor}");
     }
     if factor != 1.0 {
@@ -432,7 +437,7 @@ fn resolve_rope_object(
     if let Some(value) = object.get("partial_rotary_factor") {
         let factor = value.as_f64().with_context(|| {
             format!("config.json: {field}.partial_rotary_factor must be a number")
-        })? as f32;
+        })?;
         validate_partial_rotary_factor(factor, &format!("{field}.partial_rotary_factor"))?;
     }
     Ok(())
@@ -710,6 +715,58 @@ mod tests {
     }
 
     #[test]
+    fn parse_config_validates_partial_rotary_factor_precision_and_range() {
+        let text = r#"{"hidden_size": 8, "num_attention_heads": 4, "num_hidden_layers": 1, "intermediate_size": 4, "partial_rotary_factor": 0.99999999}"#;
+        let error = parse_config(text).unwrap_err().to_string();
+        assert!(
+            error.contains("partial rotary embeddings")
+                && error.contains("partial_rotary_factor")
+                && error.contains("0.99999999"),
+            "{error}"
+        );
+        let text = r#"{"hidden_size": 8, "num_attention_heads": 4, "num_hidden_layers": 1, "intermediate_size": 4, "partial_rotary_factor": 1.00000001}"#;
+        let error = parse_config(text).unwrap_err().to_string();
+        assert!(
+            error.contains("partial_rotary_factor must be in (0, 1]")
+                && error.contains("1.00000001"),
+            "{error}"
+        );
+        for field in ["rope_parameters", "rope_scaling"] {
+            let source = format!("{field}.partial_rotary_factor");
+            let load = |value: &str| {
+                parse_config(&format!(
+                    r#"{{"hidden_size": 8, "num_attention_heads": 4, "num_hidden_layers": 1, "intermediate_size": 4, "{field}": {{"partial_rotary_factor": {value}}}}}"#
+                ))
+            };
+            let error = load("0.99999999").unwrap_err().to_string();
+            assert!(
+                error.contains("partial rotary embeddings") && error.contains(&source),
+                "{error}"
+            );
+            assert!(load("1.0").is_ok(), "{source}");
+        }
+        for factor in ["0", "-0.5", "1.00000001", "1.5"] {
+            let text = format!(
+                r#"{{"hidden_size": 8, "num_attention_heads": 4, "num_hidden_layers": 1, "intermediate_size": 4, "partial_rotary_factor": {factor}}}"#
+            );
+            let error = parse_config(&text).unwrap_err().to_string();
+            assert!(
+                error.contains("partial_rotary_factor") && error.contains(factor),
+                "{error}"
+            );
+        }
+        for factor in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let error = validate_partial_rotary_factor(factor, "partial_rotary_factor")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("partial_rotary_factor must be finite"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn parse_config_rejects_conflicting_or_malformed_nested_rope_theta() {
         let text = r#"{"hidden_size": 8, "num_attention_heads": 4, "num_hidden_layers": 1, "intermediate_size": 4, "rope_theta": 10000, "rope_parameters": {"rope_type": "default", "rope_theta": 64}}"#;
         let error = parse_config(text).unwrap_err().to_string();
@@ -758,6 +815,46 @@ mod tests {
         .to_string();
         assert!(
             error.contains("layer_types[1] is sliding_attention"),
+            "{error}"
+        );
+        let error = parse_config(
+            r#"{"model_type": "llama", "hidden_size": 8, "num_attention_heads": 4, "num_hidden_layers": 2, "intermediate_size": 4, "use_sliding_window": true, "sliding_window": 4096, "layer_types": ["full_attention", "full_attention"]}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("sliding-window attention is not supported"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn parse_config_accepts_explicit_full_attention_layers_with_sliding_switch() {
+        for model_type in ["qwen", "qwen2", "qwen2_5", "qwen2.5", "qwen3"] {
+            let text = format!(
+                r#"{{"model_type": "{model_type}", "hidden_size": 8, "num_attention_heads": 4, "num_hidden_layers": 2, "intermediate_size": 4, "use_sliding_window": true, "sliding_window": 4096, "layer_types": ["full_attention", "full_attention"]}}"#
+            );
+            let ModelConfig::Llama(config) = parse_config(&text).unwrap() else {
+                panic!("expected a Llama config");
+            };
+            assert_eq!(config.hidden_size, 8);
+        }
+        let error = parse_config(
+            r#"{"model_type": "qwen3", "hidden_size": 8, "num_attention_heads": 4, "num_hidden_layers": 2, "intermediate_size": 4, "use_sliding_window": true, "sliding_window": 4096, "layer_types": ["full_attention"]}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("layer_types has 1 entries") && error.contains("num_hidden_layers is 2"),
+            "{error}"
+        );
+        let error = parse_config(
+            r#"{"model_type": "qwen3", "hidden_size": 8, "num_attention_heads": 4, "num_hidden_layers": 2, "intermediate_size": 4, "use_sliding_window": true, "sliding_window": "bad", "layer_types": ["full_attention", "full_attention"]}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("sliding_window must be a non-negative integer"),
             "{error}"
         );
     }

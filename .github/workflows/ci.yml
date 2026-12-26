@@ -7,20 +7,51 @@ on:
 permissions:
   contents: read
 
+env:
+  PINNED_RUST: "1.101.0"
+
 jobs:
   rust:
     name: Format, clippy, tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install Rust
+      - name: Install Rust 1.101.0
+        run: rustup toolchain install "$PINNED_RUST" --profile minimal --component rustfmt,clippy
+      - name: Show Rust 1.101.0 versions
         run: |
-          rustup toolchain install stable --profile minimal --component rustfmt,clippy
-          rustup default stable
-      - name: Format
-        run: cargo fmt --all --check
-      - name: Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
-      - name: Tests
-        run: cargo test --locked
+          rustc +"$PINNED_RUST" -Vv
+          cargo +"$PINNED_RUST" -V
+      - name: Format (Rust 1.101.0)
+        run: cargo +"$PINNED_RUST" fmt --all --check
+      - name: Clippy (Rust 1.101.0)
+        run: cargo +"$PINNED_RUST" clippy --locked --all-targets -- -D warnings
+      - name: Tests (Rust 1.101.0)
+        run: cargo +"$PINNED_RUST" test --locked
+      - name: Release tests (Rust 1.101.0)
+        run: cargo +"$PINNED_RUST" test --release --locked
+      - name: Install latest stable
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - name: Check latest stable differs from pinned
+        id: stable
+        run: |
+          stable_version="$(rustc +stable -V | awk '{print $2}')"
+          echo "version=$stable_version" >> "$GITHUB_OUTPUT"
+          if [ "$stable_version" = "$PINNED_RUST" ]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Format (latest stable)
+        if: steps.stable.outputs.run == 'true'
+        run: cargo +stable fmt --all --check
+      - name: Clippy (latest stable)
+        if: steps.stable.outputs.run == 'true'
+        run: cargo +stable clippy --locked --all-targets -- -D warnings
+      - name: Tests (latest stable)
+        if: steps.stable.outputs.run == 'true'
+        run: cargo +stable test --locked
+      - name: Release tests (latest stable)
+        if: steps.stable.outputs.run == 'true'
+        run: cargo +stable test --release --locked

@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use anyhow::{Context, Result, bail};
 
 use crate::config::Gpt2Config;
-use crate::math::{dot, linear, softmax};
+use crate::math::{dot, dot_rows, linear, softmax_in_place};
 use crate::model::Model;
 use crate::tensors::{Tensor, columns, expect_shape, row, row_count, tensor};
 
@@ -47,6 +47,7 @@ pub fn attention(
     }
     let scale = (head_size as f32).sqrt();
     let mut outputs = Vec::with_capacity(rows.len());
+    let mut scores = Vec::new();
     for row in rows {
         let projected = linear(row, c_attn_weight, c_attn_bias)?;
         let q = &projected[..n_embd];
@@ -58,13 +59,15 @@ pub fn attention(
                 .extend_from_slice(&projected[n_embd + start..n_embd + start + head_size]);
             cache.values[head]
                 .extend_from_slice(&projected[2 * n_embd + start..2 * n_embd + start + head_size]);
-            let scores: Vec<f32> = cache.keys[head]
-                .chunks_exact(head_size)
-                .map(|key| dot(q_head, key) / scale)
-                .collect();
-            let weights = softmax(&scores);
+            scores.clear();
+            scores.extend(
+                cache.keys[head]
+                    .chunks_exact(head_size)
+                    .map(|key| dot(q_head, key) / scale),
+            );
+            softmax_in_place(&mut scores);
             let mixed_head = &mut mixed[start..start + head_size];
-            for (weight, value) in weights
+            for (weight, value) in scores
                 .iter()
                 .zip(cache.values[head].chunks_exact(head_size))
             {
@@ -246,12 +249,7 @@ pub fn row_logits(
     lnf_bias: &Tensor,
 ) -> Result<Vec<f32>> {
     let normalized = layer_norm(last, lnf_weight, lnf_bias)?;
-    let vocab_size = row_count(wte)?;
-    let mut logits = Vec::with_capacity(vocab_size);
-    for token in 0..vocab_size {
-        logits.push(dot(&normalized, row(wte, token)?));
-    }
-    Ok(logits)
+    dot_rows(&normalized, wte)
 }
 
 pub fn token_logits(

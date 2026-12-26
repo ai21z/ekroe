@@ -74,9 +74,11 @@ pub fn ensure_finite_logits(scores: &[f32]) -> Result<()> {
 }
 
 pub fn argmax(scores: &[f32]) -> Result<usize> {
-    ensure_finite_logits(scores)?;
     let mut best: Option<(usize, f32)> = None;
     for (id, &score) in scores.iter().enumerate() {
+        if !score.is_finite() {
+            bail!("model produced a non-finite logit ({score}) at index {id}");
+        }
         if best.is_none_or(|(_, top)| score > top) {
             best = Some((id, score));
         }
@@ -95,11 +97,17 @@ pub fn sample_token(scores: &[f32], temperature: f64, top_p: f64, r: f64) -> Res
     if !r.is_finite() || !(0.0..1.0).contains(&r) {
         bail!("random number must be in [0, 1), got {r}");
     }
-    ensure_finite_logits(scores)?;
     if scores.is_empty() {
         bail!("vocabulary must not be empty");
     }
-    let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+    let mut max = f32::NEG_INFINITY;
+    for (id, &score) in scores.iter().enumerate() {
+        if !score.is_finite() {
+            bail!("model produced a non-finite logit ({score}) at index {id}");
+        }
+        max = max.max(score);
+    }
+    let max = max as f64;
     let weights: Vec<f64> = scores
         .iter()
         .map(|&score| ((score as f64 - max) / temperature).exp())
@@ -107,30 +115,32 @@ pub fn sample_token(scores: &[f32], temperature: f64, top_p: f64, r: f64) -> Res
     let total: f64 = weights.iter().sum();
     let mut order: Vec<usize> = (0..weights.len()).collect();
     order.sort_by(|&a, &b| weights[b].total_cmp(&weights[a]).then(a.cmp(&b)));
-    let kept: Vec<usize> = if top_p >= 1.0 {
-        order
+    let (kept_len, kept_mass) = if top_p >= 1.0 {
+        (order.len(), order.iter().map(|&id| weights[id]).sum())
     } else {
-        let mut kept = Vec::new();
         let mut mass = 0.0f64;
+        let mut kept_len = 0usize;
         for &id in &order {
-            kept.push(id);
+            kept_len += 1;
             mass += weights[id];
             if mass >= top_p * total {
                 break;
             }
         }
-        kept
+        (kept_len, mass)
     };
-    let kept_mass: f64 = kept.iter().map(|&id| weights[id]).sum();
     let target = r * kept_mass;
     let mut cumulative = 0.0f64;
-    for &id in &kept {
+    for &id in &order[..kept_len] {
         cumulative += weights[id];
         if cumulative > target {
             return Ok(id);
         }
     }
-    kept.last().copied().context("vocabulary must not be empty")
+    order[..kept_len]
+        .last()
+        .copied()
+        .context("vocabulary must not be empty")
 }
 
 #[cfg(test)]

@@ -23,7 +23,7 @@ cache for incremental generation.
 
 | | GPT-2 | Llama / Qwen (dense) |
 | --- | --- | --- |
-| Config keys | `n_embd`, `n_head`, `n_layer`, optional `n_positions`, `vocab_size` | `hidden_size`, `num_attention_heads`, `num_key_value_heads`, `num_hidden_layers`, `intermediate_size`, optional `head_dim`, `rms_norm_eps`, `rope_theta`, `rope_parameters`, `tie_word_embeddings`, `max_position_embeddings`, `vocab_size` |
+| Config keys | `n_embd`, `n_head`, `n_layer`, optional `n_positions`, `vocab_size` | `hidden_size`, `num_attention_heads`, `num_key_value_heads`, `num_hidden_layers`, `intermediate_size`, optional `head_dim`, `rms_norm_eps`, `rope_theta`, `rope_parameters`, `rope_scaling`, `partial_rotary_factor`, `tie_word_embeddings`, `attention_bias`, `max_position_embeddings`, `vocab_size`, and inactive sliding-window metadata (`use_sliding_window`, `sliding_window`, `layer_types`) |
 | Normalization | LayerNorm (`eps = 1e-5`) | RMSNorm (`rms_norm_eps`) |
 | Positions | learned `wpe` | RoPE, half-split pairs, `rope_theta` |
 | Attention | multi-head, fused QKV (`c_attn`) | grouped-query (`num_key_value_heads`), separate q/k/v/o projections, optional q/k/v/o biases |
@@ -83,7 +83,9 @@ explicit error.
 
 ## Quick start
 
-Requires Rust 1.96 or newer.
+Requires Rust 1.101.0 or newer. `rust-toolchain.toml` pins the repository to
+Rust 1.101.0 with `rustfmt` and `clippy`; CI tests 1.101.0 explicitly and also
+checks the latest stable release when it differs.
 
 ```sh
 cargo build --release
@@ -135,7 +137,7 @@ src/
   main.rs       CLI parsing and command dispatch
   config.rs     GPT-2 and Llama/Qwen config parsing, defaults, validation
   tensors.rs    safetensors parsing, Tensor storage, row access, inspect
-  math.rs       dot, softmax, silu, linear [in, out], linear_transposed [out, in]
+  math.rs       dot, dot_rows, softmax_in_place, silu, linear [in, out], linear_transposed [out, in]
   sampling.rs   tokens.json options, greedy/top-p sampling, stdin randoms
   model.rs      Model trait, config to model dispatch, shared generate loop
   gpt2.rs       GPT-2 forward pass (LayerNorm, Conv1D attention, GELU MLP)
@@ -168,22 +170,28 @@ src/
   `r * kept_mass`. Accumulating in `f64` keeps uniform large-vocabulary
   sampling accurate.
 - The model file is read into one shared buffer; aligned `F32` tensors are
-  viewed in place, so peak memory stays close to the file size (a 498 MB /
-  475 MiB GPT-2-small-sized model peaks at ~480 MiB instead of ~954 MB).
-  `F16`/`BF16` checkpoints are expanded to `f32` on load and can transiently
-  use roughly three times their payload size.
+  viewed in place, so peak memory stays close to the file size (a 497.77 MB
+  GPT-2-small-sized fixture measured 488 MiB peak working set instead of
+  ~954 MB). `F16`/`BF16` checkpoints are expanded to `f32` on load and can
+  transiently use roughly three times their payload size (Qwen3-0.6B BF16
+  measured ~4.3 GiB peak working set).
 - safetensors headers are validated before any tensor is decoded: duplicate
   names, duplicate descriptor fields, non-string or duplicate metadata,
   overlapping ranges, gaps, trailing bytes, and shape/length mismatches are
   rejected.
 - The dot product accumulates eight lanes so the compiler vectorizes it;
   decoding stays single-threaded because the matvecs are memory-bandwidth
-  bound (threading the vocabulary projection measured no gain).
+  bound (threading the vocabulary projection measured no gain). Vocabulary
+  scoring validates the output head once and walks contiguous rows; attention
+  reuses one score buffer and normalizes it in place; Qwen q/k RMSNorm updates
+  head slices in place; RoPE rotations are computed once per position and
+  reused across heads and layers; sampling merges finite-logit validation with
+  its maximum scan and avoids retaining a prefix allocation.
 - Release builds use LTO, one codegen unit, and `panic = "abort"`.
 
 ## Tests
 
-`cargo test` runs 145 unit tests across the modules — safetensors parsing
+`cargo test` runs 149 unit tests across the modules — safetensors parsing
 (dtypes, alignment, duplicate keys/fields, metadata, range coverage, shape
 and bounds handling), math kernels, sampling (including large uniform
 vocabularies), config detection/validation for both families, GPT-2 and
@@ -194,18 +202,58 @@ integration tests in `tests/cli.rs` that run the binary against `sample/` and
 were checked against an independent float64 NumPy implementation (max abs diff
 ~2e-6).
 
+Real pretrained checkpoints were verified outside the repository against
+Hugging Face Transformers 5.27.1 / PyTorch 2.16.0+cpu in float32:
+
+- `openai-community/gpt2` (`F32`, 160 tensors): prompts of 1, 8, 33, and 129
+  tokens all agreed on top-1 logits (top-5 overlap 5/5); maximum absolute logit
+  difference was `4.2e-5` to `1.75e-4` (maximum relative error `1.6e-6`);
+  greedy generation matched token-for-token (8 tokens for the 1/8/33-token
+  prompts and 4 for the 129-token prompt); `embed` matched the reference
+  embeddings exactly.
+- `Qwen/Qwen3-0.6B` (`BF16`, 311 tensors): the same prompt lengths agreed on
+  top-1 logits (top-5 overlap 5/5); maximum absolute logit difference was
+  `3.4e-5` to `6.3e-5` (maximum relative error `3.8e-6`); greedy generation
+  matched token-for-token.
+- `Qwen/Qwen2.5-0.5B` (`BF16`, 290 tensors): prompts of 1, 8, and 33 tokens
+  agreed on top-1 logits (top-5 overlap 5/5); maximum absolute logit
+  difference was `9.2e-5` to `2.67e-4` (maximum relative error `2.2e-5`);
+  greedy generation matched token-for-token.
+- `inspect` matched names, dtypes, shapes, and first values for every tensor in
+  all three checkpoints. Cached incremental `step` logits matched full-sequence
+  logits with `0` maximum absolute difference for 8 greedy steps on all three
+  checkpoints.
+
+Performance medians on the verification machine (AMD Ryzen 9 9900X), comparing
+the starting commit's release binary with the final binary using the same
+inputs and interleaved trials: on a synthetic 497.77 MB GPT-2-small-shaped
+`F32` checkpoint (12 layers, 768 hidden, 50,257 vocabulary, 4-token prompt,
+64 incremental steps, 11 trials), 9.90 ms/token versus 9.91 ms/token with a
+488 MiB peak working set (the matvecs are memory-bandwidth bound, so the
+allocation and trigonometry reductions are below run-to-run noise); on
+`Qwen/Qwen3-0.6B` (4-token prompt, 32 steps, 5 trials), 46.85 ms/token versus
+46.34 ms/token (~1.1% faster) with a 4306 MiB peak working set. Optimized and
+baseline forward passes produced identical logits on the synthetic, GPT-2, and
+Qwen3 samples checked.
+
 ## Scope and limits
 
 - Supports GPT-2 and dense Llama/Qwen-family decoders that follow the Hugging
-  Face layout above. Mixture-of-experts checkpoints, Mistral and active
-  sliding-window configurations, unsupported `model_type` values, and
-  non-default or partial RoPE settings (`partial_rotary_factor` other than 1.0,
-  top-level or nested) are rejected with explicit errors; inactive Qwen
-  sliding-window metadata is tolerated but validated (types and
-  `layer_types` length). Qwen3 `attention_bias` must agree with the bias
-  tensors present in every layer. Explicit `tie_word_embeddings: true`
-  overrides a separate head and uses the embeddings;
-  `tie_word_embeddings: false` requires `lm_head.weight`.
+  Face layout above. Mixture-of-experts checkpoints, Mistral, unsupported
+  `model_type` values, and non-default RoPE variants are rejected with explicit
+  errors. `partial_rotary_factor` is parsed and validated as `f64` before any
+  narrowing: exactly `1.0` is accepted at the top level or inside
+  `rope_parameters`/`rope_scaling`; partial, non-positive, out-of-range, and
+  non-finite values are rejected. For Qwen configs, an explicitly validated
+  `layer_types` array containing only `full_attention` is accepted even with
+  `use_sliding_window: true` (no layer uses a sliding window); `sliding_attention`
+  layers and active sliding-window configs without an all-full-attention
+  `layer_types` list are rejected. Inactive sliding-window metadata is still
+  validated for type/range and `layer_types` length against
+  `num_hidden_layers`. Qwen3 `attention_bias` must agree with the bias tensors
+  present in every layer. Explicit `tie_word_embeddings: true` overrides a
+  separate head and uses the embeddings; `tie_word_embeddings: false` requires
+  `lm_head.weight`.
 - Inspection commands reject non-finite input rows and computed outputs with
   row/column error messages; `inspect` previews non-finite stored values as
   labeled strings.
