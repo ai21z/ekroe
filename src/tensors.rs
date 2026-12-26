@@ -12,6 +12,8 @@ use serde::de::{self, MapAccess, Visitor};
 pub struct Bf16Matrix {
     bytes: Arc<Vec<u8>>,
     range: std::ops::Range<usize>,
+    #[cfg(target_arch = "x86_64")]
+    pub packed: Arc<OnceLock<Option<crate::packed::Packed>>>,
 }
 
 impl Bf16Matrix {
@@ -451,6 +453,8 @@ pub fn parse_tensors(file: Arc<Vec<u8>>) -> Result<HashMap<String, Tensor>> {
                 Storage::Bf16(Bf16Matrix {
                     bytes: Arc::clone(&file),
                     range: data_start + descriptor.start..data_start + descriptor.end,
+                    #[cfg(target_arch = "x86_64")]
+                    packed: Default::default(),
                 })
             }
             "BF16" => Storage::Owned(
@@ -632,6 +636,8 @@ pub fn test_bf16_matrix(shape: Vec<u64>, bits: impl Iterator<Item = u16>) -> Ten
         storage: Storage::Bf16(Bf16Matrix {
             range: 0..bytes.len(),
             bytes: Arc::new(bytes),
+            #[cfg(target_arch = "x86_64")]
+            packed: Default::default(),
         }),
     }
 }

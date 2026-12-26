@@ -28,6 +28,7 @@ show how to pass these files to Tinfer.
 | `block` | `<model.safetensors> <config.json> <layer> <input.json>` | one transformer block's output for the given rows |
 | `logits` | `<model.safetensors> <config.json> <ids.json>` | next-token logits for the last position |
 | `generate` | `<model.safetensors> <config.json> <ids.json> <tokens.json>` | generated token IDs |
+| `bench` | `<model.safetensors> <config.json> <ids.json> <steps>` | loading and first-prompt times, six decode rates and their median |
 
 Run `tinfer -h` or `tinfer --help` to list the commands. Only `embed`,
 `attn` and `block` require GPT-2. Layer numbers start at zero.
@@ -37,6 +38,28 @@ Tinfer uses a buffered reader and checks each row against `n_embd` as it
 arrives. For non-finite inputs or outputs, the layer commands report the
 row and column. The `inspect` command labels non-finite values in the
 checkpoint so the result stays valid JSON.
+
+## Benchmark settings
+
+`bench` runs one warm-up and six timed trials using greedy decoding.
+Each trial starts with the same prompt. Timing begins after Tinfer has
+processed it. Choose a positive step count that fits in the model's
+context window along with the prompt. See [CPU benchmarks](benchmarks.md)
+for examples.
+
+Two optional environment variables control large BF16 projections for
+`logits`, `generate` and `bench`.
+
+- `TINFER_PACK_BF16=1` enables lossless packing on x86-64 CPUs with
+  AVX-512F and AVX-512DQ. The first prompt takes longer and uses more RAM.
+  Leave it off for short requests. On other CPUs, Tinfer skips packing.
+- `TINFER_THREADS` sets the maximum number of threads from 1 through 8,
+  including the calling thread. The default is two threads, or four with
+  packing enabled on a supported CPU. Tinfer also limits the thread count
+  to the number of logical processors available to the process.
+
+Check `threads` and `packed_bf16` in the benchmark output. Small models
+may use just one thread and skip packing even if you enable it.
 
 ## Generation settings
 

@@ -63,15 +63,15 @@ requested token.
 
 ### Decoding choices
 
-Greedy decoding picks the largest logit. When scores tie, the lower token
-ID wins. Sampling also breaks ties by token ID.
+Greedy decoding picks the token with the highest logit. Both greedy
+decoding and sampling put the lower token ID first when scores tie.
 
 For sampling, Tinfer computes `exp((logit - max_logit) / temperature)`
 in `f64` and sorts the weights from largest to smallest. It keeps the
-shortest prefix whose share of the total mass reaches `top_p`. Given `r` from
-stdin, it picks the first token whose cumulative weight exceeds
-`r * kept_mass`. Accumulating in `f64` helps
-keep sampling accurate when a large vocabulary has uniform weights.
+shortest prefix whose share of the total mass reaches `top_p`. Using the
+random value `r` supplied on stdin, Tinfer picks the first token whose
+cumulative weight exceeds `r * kept_mass`. Summing in `f64`
+reduces rounding error when many tokens have the same weight.
 
 ## Loading a checkpoint
 
@@ -80,20 +80,19 @@ duplicate names or descriptor fields, duplicate metadata keys, non-string
 metadata, overlapping ranges, gaps, trailing bytes and mismatches between
 shape and data length.
 
-Tinfer reads the file into a shared byte buffer. It reads aligned `F32`
+Tinfer loads the file into a shared byte buffer and uses aligned `F32`
 tensors and `BF16` matrices in place. Each BF16 weight occupies two bytes.
-Tinfer reads them in little-endian order, even at unaligned offsets, and
-widens each value to `f32` as it computes. An embedding lookup expands
-only the requested row. Tinfer copies misaligned `F32` tensors and expands
-`F16` tensors and non-matrix `BF16` tensors at load time.
+Even at an unaligned offset, Tinfer reads the pair in little-endian order
+and converts it to `f32` as needed. An embedding lookup expands only the
+requested row. At load time, Tinfer copies misaligned `F32` tensors and
+expands `F16` tensors and non-matrix `BF16` tensors.
 
 Tinfer keeps the raw bytes of `I32` tensors so `inspect` can display exact
 integers. It converts them to `f32` only when inference reads them. If a
 non-empty aligned `F32` tensor or `BF16` matrix already needs the file buffer,
-`I32` tensors share it. Otherwise Tinfer copies the integer payloads and releases the
-file buffer after loading. On I32-only checkpoints, both copies briefly
-coexist during parsing, which raises peak memory use. Empty tensors never
-keep the buffer alive.
+`I32` tensors share it. Otherwise Tinfer copies the integers and releases
+the file buffer after loading. For I32-only checkpoints, peak memory use
+includes both copies. Empty tensors never keep the buffer alive.
 
 ## CPU execution
 
@@ -103,10 +102,17 @@ dot products when available. The portable path uses the same accumulation
 order. Both paths multiply and sum in `f32`.
 
 For BF16 projections with at least 128 output rows and 1,048,576 weights,
-Tinfer splits the rows between the decoding thread and one reusable worker
-when at least two CPUs are available. Each thread computes complete rows.
-Tinfer joins the results in vocabulary or projection order. If the worker
-is unavailable, the decoding thread computes all rows.
+Tinfer can split rows between the decoding thread and reusable workers.
+Each thread computes complete rows. Tinfer joins the results in order and
+computes missing rows locally if a worker fails.
+
+The [optional AVX-512 path](configuration.md#benchmark-settings) caches a
+second copy of eligible matrices in 8×8 tiles. Both dimensions must be
+multiples of eight. Each tile keeps all 64 low bytes. If all the high
+bytes appear in a 16-entry lookup table, Tinfer stores two indices per
+byte, bringing the tile down to 96 bytes. Otherwise it keeps all 128 bytes.
+Both layouts preserve every BF16 bit. The kernel processes eight rows at
+once and preserves the order of operations within each row.
 
 Tinfer validates the output head once per scoring pass and reads contiguous
 rows. Attention reuses a single score buffer and normalizes it in place.
@@ -124,6 +130,7 @@ src/
   config.rs     GPT-2 and Llama/Qwen config parsing, defaults, validation
   tensors.rs    safetensors parsing, Tensor storage, row access, inspect
   math.rs       dot, dot_rows, softmax_in_place, silu, linear [in, out], linear_transposed [out, in]
+  packed.rs     lossless BF16 tile packing and x86-64 AVX-512 projections
   sampling.rs   tokens.json options, greedy/top-p sampling, stdin randoms
   model.rs      Model trait, config to model dispatch, shared generate loop
   gpt2.rs       GPT-2 forward pass (LayerNorm, Conv1D attention, GELU MLP)

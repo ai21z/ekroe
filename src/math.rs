@@ -1,3 +1,4 @@
+use std::cell::{Cell, OnceCell};
 use std::sync::mpsc;
 use std::thread;
 
@@ -47,12 +48,13 @@ pub fn dot_rows(input: &[f32], weight: &Tensor) -> Result<Vec<f32>> {
             bail!("weight data does not match its shape");
         }
         if expected >= 1024 * 1024 && rows >= 128 {
-            thread_local! {
-                static WORKER: Option<ProjectionWorker> = ProjectionWorker::start();
-            }
-            if let Some(output) = WORKER.with(|w| w.as_ref()?.project(input, matrix, rows)) {
-                return Ok(output);
-            }
+            return POOL.with(|slot| {
+                let pool = slot
+                    .get_or_init(ProjectionPool::new)
+                    .as_ref()
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                Ok(pool.project(input, matrix, rows))
+            });
         }
         return Ok(project_bf16(input, matrix.elements()));
     }
@@ -66,22 +68,37 @@ pub fn dot_rows(input: &[f32], weight: &Tensor) -> Result<Vec<f32>> {
         .collect())
 }
 
+struct Job {
+    matrix: Bf16Matrix,
+    rows: std::ops::Range<usize>,
+    input: Vec<f32>,
+}
+
 struct ProjectionWorker {
-    jobs: mpsc::Sender<(Bf16Matrix, usize, Vec<f32>)>,
+    jobs: mpsc::Sender<Job>,
     results: mpsc::Receiver<Vec<f32>>,
 }
 
-impl ProjectionWorker {
-    fn start() -> Option<Self> {
-        if thread::available_parallelism().ok()?.get() < 2 {
-            return None;
+fn receive<T>(rx: &mpsc::Receiver<T>, spin: bool) -> Option<T> {
+    if spin {
+        for _ in 0..5000 {
+            if let Ok(value) = rx.try_recv() {
+                return Some(value);
+            }
+            std::hint::spin_loop();
         }
-        let (jobs, requests) = mpsc::channel::<(Bf16Matrix, usize, Vec<f32>)>();
+    }
+    rx.recv().ok()
+}
+
+impl ProjectionWorker {
+    fn start(spin: bool) -> Option<Self> {
+        let (jobs, requests) = mpsc::channel::<Job>();
         let (outputs, results) = mpsc::channel();
         thread::Builder::new()
             .spawn(move || {
-                for (matrix, start, input) in requests {
-                    let output = project_bf16(&input, &matrix.elements()[start..]);
+                while let Some(job) = receive(&requests, spin) {
+                    let output = project_range(&job.input, &job.matrix, job.rows);
                     if outputs.send(output).is_err() {
                         break;
                     }
@@ -90,16 +107,108 @@ impl ProjectionWorker {
             .ok()?;
         Some(Self { jobs, results })
     }
+}
 
-    fn project(&self, input: &[f32], matrix: &Bf16Matrix, rows: usize) -> Option<Vec<f32>> {
-        let split = (rows / 2) * input.len();
-        self.jobs
-            .send((matrix.clone(), split, input.to_vec()))
-            .ok()?;
-        let mut output = project_bf16(input, &matrix.elements()[..split]);
-        output.extend(self.results.recv().ok()?);
-        Some(output)
+struct ProjectionPool {
+    workers: Vec<ProjectionWorker>,
+    pack: bool,
+    used_packing: Cell<bool>,
+}
+
+thread_local! {
+    static POOL: OnceCell<Result<ProjectionPool>> = const { OnceCell::new() };
+}
+
+pub fn projection_stats() -> (usize, bool) {
+    POOL.with(|slot| match slot.get() {
+        Some(Ok(pool)) => (pool.workers.len() + 1, pool.used_packing.get()),
+        _ => (1, false),
+    })
+}
+
+impl ProjectionPool {
+    fn new() -> Result<Self> {
+        #[cfg(target_arch = "x86_64")]
+        let pack = std::env::var_os("TINFER_PACK_BF16").as_deref() == Some("1".as_ref())
+            && crate::packed::supported();
+        #[cfg(not(target_arch = "x86_64"))]
+        let pack = false;
+        let available = thread::available_parallelism().map_or(1, usize::from);
+        let count = match std::env::var_os("TINFER_THREADS") {
+            Some(s) => s
+                .to_str()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|v| (1..=8).contains(v))
+                .context("TINFER_THREADS must be between 1 and 8")?,
+            None if pack => 4,
+            None => 2,
+        };
+        let workers = (1..count.min(available))
+            .filter_map(|_| ProjectionWorker::start(pack))
+            .collect();
+        Ok(Self {
+            workers,
+            pack,
+            used_packing: Cell::new(false),
+        })
     }
+
+    fn project(&self, input: &[f32], matrix: &Bf16Matrix, rows: usize) -> Vec<f32> {
+        #[cfg(target_arch = "x86_64")]
+        if self.pack
+            && matrix
+                .packed
+                .get_or_init(|| crate::packed::Packed::new(matrix.elements(), input.len()))
+                .is_some()
+        {
+            self.used_packing.set(true);
+        }
+        let group = if self.pack && rows.is_multiple_of(8) {
+            8
+        } else {
+            1
+        };
+        let stride = rows / group / (self.workers.len() + 1) * group;
+        let local = rows - stride * self.workers.len();
+        let mut sent = 0;
+        for (i, worker) in self.workers.iter().enumerate() {
+            let start = local + i * stride;
+            let job = Job {
+                matrix: matrix.clone(),
+                rows: start..start + stride,
+                input: input.to_vec(),
+            };
+            if worker.jobs.send(job).is_err() {
+                break;
+            }
+            sent += 1;
+        }
+        let mut output = project_range(input, matrix, 0..local);
+        output.reserve_exact(rows - local);
+        for (i, worker) in self.workers[..sent].iter().enumerate() {
+            if let Some(part) = receive(&worker.results, self.pack) {
+                output.extend(part);
+            } else {
+                let start = local + i * stride;
+                output.extend(project_range(input, matrix, start..start + stride));
+            }
+        }
+        if sent < self.workers.len() {
+            output.extend(project_range(input, matrix, local + sent * stride..rows));
+        }
+        output
+    }
+}
+
+fn project_range(input: &[f32], matrix: &Bf16Matrix, rows: std::ops::Range<usize>) -> Vec<f32> {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(Some(packed)) = matrix.packed.get() {
+        return packed.project(input, rows);
+    }
+    project_bf16(
+        input,
+        &matrix.elements()[rows.start * input.len()..rows.end * input.len()],
+    )
 }
 
 fn project_bf16(input: &[f32], matrix: &[[u8; 2]]) -> Vec<f32> {
@@ -244,6 +353,33 @@ mod tests {
                 linear(&input, &reference, &bias).unwrap()
             );
         }
+    }
+
+    #[test]
+    fn projection_pool_splits_whole_tiles_and_falls_back_on_worker_loss() {
+        let rows = 40;
+        let input: Vec<_> = (0..24).map(|j| (j as f32 - 7.0) / 17.0).collect();
+        let bits = (0..rows * 24).map(|i| 0x3800 + (i % 1024) as u16);
+        let weights = test_bf16_matrix(vec![rows as u64, 24], bits);
+        let matrix = weights.bf16_matrix().unwrap();
+        let (jobs, _) = mpsc::channel();
+        let (_, results) = mpsc::channel();
+        let mut pool = ProjectionPool {
+            workers: (0..2)
+                .filter_map(|_| ProjectionWorker::start(false))
+                .collect(),
+            pack: false,
+            used_packing: Cell::new(false),
+        };
+        #[cfg(target_arch = "x86_64")]
+        {
+            pool.pack = crate::packed::supported();
+        }
+        let expected = bf16_rows(&input, matrix.elements());
+        assert_eq!(pool.project(&input, matrix, rows), expected);
+        assert_eq!(pool.used_packing.get(), pool.pack);
+        pool.workers.push(ProjectionWorker { jobs, results });
+        assert_eq!(pool.project(&input, matrix, rows), expected);
     }
 
     #[test]

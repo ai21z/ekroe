@@ -4,13 +4,12 @@
 
 [![CI](https://github.com/ai21z/tinfer/actions/workflows/ci.yml/badge.svg)](https://github.com/ai21z/tinfer/actions/workflows/ci.yml)
 
-Tinfer runs GPT-2 and dense Llama and Qwen models on a CPU. It implements
-the transformer forward pass from scratch in Rust, without ML libraries.
+Tinfer runs GPT-2 and dense Llama and Qwen models on a CPU. The forward
+pass is written from scratch in Rust, without ML libraries.
 
-Give it a Hugging Face `safetensors` checkpoint and a list of token IDs.
-You can generate more IDs, see the score for every possible next token,
-or inspect the weights. To work with text, use the model's tokenizer
-separately.
+With a Hugging Face `safetensors` checkpoint and a prompt, you can generate
+tokens, score every possible next token or inspect the weights. Tinfer
+expects token IDs, so you'll need the model's tokenizer to work with text.
 
 ## Quick start
 
@@ -31,15 +30,16 @@ cargo run --release -- generate sample/llama/model.safetensors sample/llama/conf
 # [2,4,4,4]
 ```
 
-Both examples start with `[1, 2, 3]` from `ids.json`. The output contains
-only the four new IDs. To change how many tokens you get, edit `count`
-in the sample's `tokens.json`.
+Both samples read `[1, 2, 3]` from `ids.json` and print only the four new
+IDs. To generate more or fewer tokens, change `count` in the sample's
+`tokens.json`.
 
 ## Commands
 
 | Command | What it returns | Models |
 | --- | --- | --- |
 | `generate` | New token IDs | All supported models |
+| `bench` | Generation speed in tokens per second | All supported models |
 | `logits` | One next-token score per vocabulary entry | All supported models |
 | `inspect` | Tensor names, types, shapes and first values | Any supported safetensors file |
 | `embed` | Token and position embeddings added together | GPT-2 |
@@ -57,24 +57,26 @@ set a temperature and supply one random number per token on stdin.
   attention and a separate output head. Qwen3 also supports query and key
   normalization. Tinfer requires full attention and default RoPE.
 - Tinfer caches keys and values for one sequence at a time. Large BF16
-  projections can use a second CPU thread. There's no server or batching.
+  projections can use multiple CPU threads. There's no server or batching.
 - The checkpoint must fit in RAM. Tinfer reads aligned `F32` weights and
   `BF16` matrices in place. It expands `F16` to `f32` and supports `I32`
   tensors. Quantized and mixture-of-experts models are unsupported.
 
 ## CPU performance
 
-On an AMD Ryzen 9 9900X, pretrained Qwen3-0.6B generated **89% more
-tokens per second** and used **66% less peak RAM** with compact BF16 weights.
+On an AMD Ryzen 9 9900X, pretrained Qwen3-0.6B generated **50.66 tokens/second**
+with lossless BF16 packing. Packing used about 875 MiB more RAM and took
+longer to process the first prompt. For short requests, the default can
+finish sooner.
 
-| Qwen3-0.6B | Tokens/second | Peak RAM |
+| Qwen3-0.6B | Median tokens/second | First prompt |
 | --- | ---: | ---: |
-| Before, one thread | 22.59 | 4,306 MiB |
-| Compact BF16 with AVX2, one thread | 37.01 | 1,453 MiB |
-| Compact BF16 with AVX2, two threads | 42.75 | 1,453 MiB |
+| Default, two threads | 32.77 | 91 ms |
+| Packed BF16, four threads | 50.66 | 536 ms |
 
-The synthetic GPT-2 small model stayed near 100 tokens/second.
-See [Benchmarks](docs/benchmarks.md) for the test setup and earlier results.
+Set `TINFER_PACK_BF16=1` on a supported AVX-512 CPU to try packing.
+The [benchmark guide](docs/benchmarks.md) shows how to compare thread
+counts on your CPU and lists memory use and earlier results.
 
 ## Documentation
 

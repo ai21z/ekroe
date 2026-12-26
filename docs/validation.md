@@ -12,15 +12,19 @@ cargo build --release
 cargo test
 ```
 
-The 160 unit tests cover both model families, config detection and validation,
-math kernels, the shared generation loop and sampling with large uniform
-vocabularies. Cache tests compare step-by-step decoding with full forward
-passes and check when a model can start or continue a sequence. BF16 tests
-compare compact weights with their exact `f32` equivalents, including
-tied and untied output heads, odd row counts and unaligned data.
+Unit tests cover both model families, config detection and validation,
+math kernels, the shared generation loop and sampling when many tokens
+have equal probability. Cache tests compare step-by-step decoding with
+full forward passes and check when a model can start or continue a sequence.
+
+The BF16 tests compare compact weights with their exact `f32` equivalents.
+They cover tied and untied output heads, odd row counts and unaligned data.
+Packing tests check compressed and uncompressed tiles, row ranges and
+recovery from worker failure. On compatible AVX-512 CPUs, they also check
+that scores match exactly.
 
 The safetensors tests cover dtypes, alignment, duplicate keys and fields,
-metadata, range coverage, shapes and bounds. The 18 CLI tests in `tests/cli.rs`
+metadata, range coverage, shapes and bounds. The CLI tests in `tests/cli.rs`
 run the binary against `sample/` and `sample/llama/`.
 
 ## Sample logits
@@ -33,10 +37,9 @@ cargo run --release -- logits sample/model.safetensors sample/config.json sample
 # [-0.004482819,0.07773431,-0.019233413,0.07343622,0.0706746,-0.006751338,-0.035331942,0.04374883,-0.11800191,-0.14339525,0.018103,0.033231378]
 ```
 
-The two-layer Qwen3-style model in `sample/llama/` uses
-RMSNorm, half-split RoPE with `head_dim` 4,
-grouped-query attention and SwiGLU. The fixture includes q/k/v/o projection
-biases, q/k norms and a separate `lm_head`.
+The two-layer Qwen3-style model in `sample/llama/` uses RMSNorm, half-split
+RoPE with `head_dim` 4, grouped-query attention and SwiGLU. The sample
+includes q/k/v/o projection biases, q/k norms and a separate `lm_head`.
 
 ```sh
 cargo run --release -- logits sample/llama/model.safetensors sample/llama/config.json sample/llama/ids.json

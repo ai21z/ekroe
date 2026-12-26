@@ -399,6 +399,45 @@ fn inspection_commands_reject_wrong_width_input_rows() {
 }
 
 #[test]
+fn bench_reports_six_decode_trials_and_median() {
+    let output = run(&[
+        "bench",
+        &sample("llama/model.safetensors"),
+        &sample("llama/config.json"),
+        &sample("llama/ids.json"),
+        "4",
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["steps"], 4);
+    assert_eq!(report["threads"], 1);
+    assert_eq!(report["packed_bf16"], false);
+    let mut rates: Vec<f64> = serde_json::from_value(report["tokens_per_second"].clone()).unwrap();
+    assert_eq!(rates.len(), 6);
+    assert!(rates.iter().all(|&v| v.is_finite() && v > 0.0));
+    rates.sort_by(f64::total_cmp);
+    assert_eq!(
+        report["median_tokens_per_second"],
+        (rates[2] + rates[3]) / 2.0
+    );
+}
+
+#[test]
+fn bench_checks_steps_before_decoding() {
+    for (steps, expected) in [("0", "positive integer"), ("14", "position limit")] {
+        let output = run(&[
+            "bench",
+            &sample("model.safetensors"),
+            &sample("config.json"),
+            &sample("ids.json"),
+            steps,
+        ]);
+        assert!(!output.status.success());
+        assert!(stderr(&output).contains(expected));
+    }
+}
+
+#[test]
 fn help_flag_prints_usage() {
     for flag in ["-h", "--help"] {
         let output = run(&[flag]);

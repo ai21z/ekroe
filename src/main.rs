@@ -3,6 +3,8 @@ mod gpt2;
 mod llama;
 mod math;
 mod model;
+#[cfg(target_arch = "x86_64")]
+mod packed;
 mod sampling;
 mod tensors;
 
@@ -11,6 +13,7 @@ use std::fmt;
 use std::fs;
 use std::io::BufReader;
 use std::process;
+use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::de::{self, DeserializeSeed, SeqAccess, Visitor};
@@ -255,6 +258,56 @@ fn generate(
     serde_json::to_string(&generated).context("serializing generated ids to JSON")
 }
 
+fn bench(model_path: &str, config_path: &str, ids_path: &str, steps: &str) -> Result<String> {
+    let steps = steps
+        .parse::<usize>()
+        .ok()
+        .filter(|&n| n > 0)
+        .context("steps must be a positive integer")?;
+    let ids = read_ids(ids_path)?;
+    let start = Instant::now();
+    let mut model = load_model(&read_config(config_path)?, load_tensors(model_path)?)?;
+    let load_ms = start.elapsed().as_secs_f64() * 1000.0;
+    if steps > model.max_positions().saturating_sub(ids.len()) {
+        bail!("prompt and benchmark steps exceed the model's position limit");
+    }
+
+    let mut samples = [0.0; 6];
+    let mut first_prompt_ms = 0.0;
+    for trial in 0..=samples.len() {
+        let start = Instant::now();
+        let mut logits = model.logits(&ids)?;
+        if trial == 0 {
+            first_prompt_ms = start.elapsed().as_secs_f64() * 1000.0;
+        }
+        let start = Instant::now();
+        for _ in 0..steps {
+            logits = model.step(sampling::argmax(&logits)?)?;
+        }
+        let seconds = start.elapsed().as_secs_f64();
+        ensure_finite_logits(&logits)?;
+        if trial > 0 {
+            if seconds == 0.0 {
+                bail!("benchmark was shorter than the timer resolution, increase steps");
+            }
+            samples[trial - 1] = steps as f64 / seconds;
+        }
+    }
+    let mut sorted = samples;
+    sorted.sort_by(f64::total_cmp);
+    let (threads, packed) = math::projection_stats();
+    Ok(serde_json::json!({
+        "steps": steps,
+        "threads": threads,
+        "packed_bf16": packed,
+        "load_ms": load_ms,
+        "first_prompt_ms": first_prompt_ms,
+        "tokens_per_second": samples,
+        "median_tokens_per_second": (sorted[2] + sorted[3]) / 2.0,
+    })
+    .to_string())
+}
+
 const USAGE: &str = "usage: tinfer <command> [arguments]
 
   inspect <model.safetensors>
@@ -262,6 +315,7 @@ const USAGE: &str = "usage: tinfer <command> [arguments]
   attn <model.safetensors> <config.json> <layer> <input.json>
   block <model.safetensors> <config.json> <layer> <input.json>
   logits <model.safetensors> <config.json> <ids.json>
+  bench <model.safetensors> <config.json> <ids.json> <steps>
   generate <model.safetensors> <config.json> <ids.json> <tokens.json>";
 
 fn main() {
@@ -290,6 +344,10 @@ fn main() {
         },
         Some("logits") => match (args.get(2), args.get(3), args.get(4)) {
             (Some(model), Some(config), Some(ids)) => logits(model, config, ids),
+            _ => Err(anyhow!(USAGE)),
+        },
+        Some("bench") => match &args[2..] {
+            [model, config, ids, steps] => bench(model, config, ids, steps),
             _ => Err(anyhow!(USAGE)),
         },
         Some("generate") => match (args.get(2), args.get(3), args.get(4), args.get(5)) {
