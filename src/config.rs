@@ -69,7 +69,7 @@ struct RawLlamaConfig {
     #[serde(default = "default_rms_norm_eps")]
     rms_norm_eps: f32,
     #[serde(default)]
-    rope_theta: Option<f32>,
+    rope_theta: Option<f64>,
     #[serde(default)]
     rope_type: Option<String>,
     #[serde(default)]
@@ -351,30 +351,37 @@ fn validate_partial_rotary_factor(factor: f64, source: &str) -> Result<()> {
 }
 
 fn resolve_rope_theta(raw: &RawLlamaConfig) -> Result<f32> {
-    let mut theta = None;
+    let mut theta: Option<f64> = None;
     if let Some(top) = raw.rope_theta {
-        if !top.is_finite() || top <= 0.0 {
-            bail!("config.json: rope_theta must be a positive number, got {top}");
-        }
+        validate_rope_theta(top, "rope_theta")?;
         theta = Some(top);
     }
     resolve_rope_object(raw.rope_parameters.as_ref(), "rope_parameters", &mut theta)?;
     resolve_rope_object(raw.rope_scaling.as_ref(), "rope_scaling", &mut theta)?;
-    Ok(theta.unwrap_or(10_000.0))
+    let theta = theta.unwrap_or(10_000.0);
+    let narrowed = theta as f32;
+    if !narrowed.is_finite() || narrowed <= 0.0 {
+        bail!("config.json: rope_theta is out of range for f32: {theta}");
+    }
+    Ok(narrowed)
 }
 
-fn parse_rope_theta_field(value: &serde_json::Value, field: &str) -> Result<f32> {
+fn validate_rope_theta(value: f64, source: &str) -> Result<()> {
+    if !value.is_finite() || value <= 0.0 {
+        bail!("config.json: {source} must be a positive number, got {value}");
+    }
+    Ok(())
+}
+
+fn parse_rope_theta_field(value: &serde_json::Value, field: &str) -> Result<f64> {
     let parsed = value
         .as_f64()
         .with_context(|| format!("config.json: {field}.rope_theta must be a number"))?;
-    let parsed = parsed as f32;
-    if !parsed.is_finite() || parsed <= 0.0 {
-        bail!("config.json: {field}.rope_theta must be a positive number, got {parsed}");
-    }
+    validate_rope_theta(parsed, &format!("{field}.rope_theta"))?;
     Ok(parsed)
 }
 
-fn set_rope_theta(theta: &mut Option<f32>, value: f32, field: &str) -> Result<()> {
+fn set_rope_theta(theta: &mut Option<f64>, value: f64, field: &str) -> Result<()> {
     match *theta {
         Some(existing) if existing != value => {
             bail!(
@@ -392,7 +399,7 @@ fn set_rope_theta(theta: &mut Option<f32>, value: f32, field: &str) -> Result<()
 fn resolve_rope_object(
     value: Option<&serde_json::Value>,
     field: &str,
-    theta: &mut Option<f32>,
+    theta: &mut Option<f64>,
 ) -> Result<()> {
     let Some(value) = value else {
         return Ok(());
@@ -793,6 +800,21 @@ mod tests {
         ] {
             assert!(parse_config(text).is_ok(), "{text}");
         }
+    }
+
+    #[test]
+    fn parse_config_rejects_precision_conflicting_rope_theta() {
+        let text = r#"{"hidden_size": 8, "num_attention_heads": 4, "num_hidden_layers": 1, "intermediate_size": 4, "rope_theta": 10000, "rope_parameters": {"rope_theta": 10000.0001}}"#;
+        let error = parse_config(text).unwrap_err().to_string();
+        assert!(error.contains("conflicting rope_theta values"), "{error}");
+        let text = r#"{"hidden_size": 8, "num_attention_heads": 4, "num_hidden_layers": 1, "intermediate_size": 4, "rope_parameters": {"rope_theta": 10000}, "rope_scaling": {"rope_theta": 10000.0001}}"#;
+        let error = parse_config(text).unwrap_err().to_string();
+        assert!(error.contains("conflicting rope_theta values"), "{error}");
+        let text = r#"{"hidden_size": 8, "num_attention_heads": 4, "num_hidden_layers": 1, "intermediate_size": 4, "rope_theta": 10000, "rope_parameters": {"rope_theta": 10000.0}}"#;
+        let ModelConfig::Llama(config) = parse_config(text).unwrap() else {
+            panic!("expected a Llama config");
+        };
+        assert_eq!(config.rope_theta, 10_000.0);
     }
 
     #[test]

@@ -369,6 +369,36 @@ fn inspection_commands_reject_non_finite_inputs_and_outputs() {
 }
 
 #[test]
+fn inspection_commands_reject_wrong_width_input_rows() {
+    let wide = temp_file("oversized-row", "[[0,0,0,0,0,0,0,0,0]]");
+    let short = temp_file("short-row", "[[0,0,0,0,0,0,0]]");
+    for input in [&wide, &short] {
+        for command in ["attn", "block"] {
+            let output = run(&[
+                command,
+                &sample("model.safetensors"),
+                &sample("config.json"),
+                "0",
+                input,
+            ]);
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "{command} stderr: {}",
+                stderr(&output)
+            );
+            assert!(
+                stderr(&output).contains("row 0 has"),
+                "{command} stderr: {}",
+                stderr(&output)
+            );
+        }
+    }
+    let _ = fs::remove_file(&wide);
+    let _ = fs::remove_file(&short);
+}
+
+#[test]
 fn help_flag_prints_usage() {
     for flag in ["-h", "--help"] {
         let output = run(&[flag]);

@@ -15,7 +15,9 @@ pub enum Storage {
         len: usize,
     },
     I32 {
-        integers: Vec<i32>,
+        bytes: Arc<Vec<u8>>,
+        offset: usize,
+        len: usize,
         floats: OnceLock<Vec<f32>>,
     },
 }
@@ -30,9 +32,16 @@ impl fmt::Debug for Storage {
                 .field("offset", offset)
                 .field("len", len)
                 .finish(),
-            Self::I32 { integers, floats } => f
+            Self::I32 {
+                bytes,
+                offset,
+                len,
+                floats,
+            } => f
                 .debug_struct("I32")
-                .field("len", &integers.len())
+                .field("bytes_len", &bytes.len())
+                .field("offset", offset)
+                .field("len", len)
                 .field("floats_initialized", &floats.get().is_some())
                 .finish(),
         }
@@ -57,18 +66,46 @@ impl Tensor {
                 bytemuck::try_cast_slice(slice)
                     .map_err(|error| anyhow!("tensor data cannot be read as f32: {error}"))
             }
-            Storage::I32 { integers, floats } => Ok(floats
-                .get_or_init(|| integers.iter().map(|&value| value as f32).collect())
-                .as_slice()),
+            Storage::I32 {
+                bytes,
+                offset,
+                len,
+                floats,
+            } => {
+                let slice = bytes
+                    .get(*offset..*offset + *len * size_of::<i32>())
+                    .context("tensor data is out of bounds")?;
+                if let Some(values) = floats.get() {
+                    return Ok(values.as_slice());
+                }
+                Ok(floats
+                    .get_or_init(|| {
+                        slice
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|chunk| i32::from_le_bytes(*chunk) as f32)
+                            .collect()
+                    })
+                    .as_slice())
+            }
         }
     }
 
     fn inspect_preview(&self, count: usize) -> Result<Vec<serde_json::Value>> {
         match &self.storage {
-            Storage::I32 { integers, .. } => Ok(integers[..integers.len().min(count)]
-                .iter()
-                .map(|&value| serde_json::json!(value))
-                .collect()),
+            Storage::I32 {
+                bytes, offset, len, ..
+            } => {
+                let bytes = bytes
+                    .get(*offset..*offset + *len * size_of::<i32>())
+                    .context("tensor data is out of bounds")?;
+                let integers = bytes.as_chunks::<4>().0;
+                Ok(integers[..integers.len().min(count)]
+                    .iter()
+                    .map(|chunk| serde_json::json!(i32::from_le_bytes(*chunk)))
+                    .collect())
+            }
             _ => {
                 let values = self.values()?;
                 Ok(values[..values.len().min(count)]
@@ -345,12 +382,9 @@ pub fn parse_tensors(file: Arc<Vec<u8>>) -> Result<HashMap<String, Tensor>> {
                 }
             }
             "I32" => Storage::I32 {
-                integers: bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|chunk| i32::from_le_bytes(*chunk))
-                    .collect(),
+                bytes: Arc::clone(&file),
+                offset: data_start + descriptor.start,
+                len: descriptor.elements,
                 floats: OnceLock::new(),
             },
             "F16" => Storage::Owned(
@@ -619,6 +653,18 @@ mod tests {
         assert_eq!(row(weights, 1).unwrap(), &[3.0, 4.0]);
         let ids = tensors.get("ids").unwrap();
         assert_eq!(ids.dtype, "I32");
+        assert!(matches!(
+            &ids.storage,
+            Storage::I32 { floats, .. } if floats.get().is_none()
+        ));
+        assert_eq!(
+            ids.inspect_preview(3).unwrap(),
+            vec![
+                serde_json::json!(1),
+                serde_json::json!(-2),
+                serde_json::json!(3)
+            ]
+        );
         assert!(matches!(
             &ids.storage,
             Storage::I32 { floats, .. } if floats.get().is_none()

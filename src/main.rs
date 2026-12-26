@@ -7,10 +7,12 @@ mod sampling;
 mod tensors;
 
 use std::env;
+use std::fmt;
 use std::fs;
 use std::process;
 
 use anyhow::{Context, Result, anyhow, bail};
+use serde::de::{self, DeserializeSeed, SeqAccess, Visitor};
 
 use crate::config::{Gpt2Config, ModelConfig, read_config};
 use crate::gpt2::{
@@ -37,14 +39,115 @@ fn ensure_finite_rows(label: &str, rows: &[Vec<f32>]) -> Result<()> {
     Ok(())
 }
 
-fn read_rows(path: &str) -> Result<Vec<Vec<f32>>> {
+struct RowsSeed {
+    expected_width: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for RowsSeed {
+    type Value = Vec<Vec<f32>>;
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct RowsVisitor {
+            expected_width: usize,
+        }
+
+        impl<'de> Visitor<'de> for RowsVisitor {
+            type Value = Vec<Vec<f32>>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an array of rows")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut rows = Vec::new();
+                while let Some(row) = seq.next_element_seed(RowSeed {
+                    expected_width: self.expected_width,
+                    row_index: rows.len(),
+                })? {
+                    rows.push(row);
+                }
+                Ok(rows)
+            }
+        }
+
+        deserializer.deserialize_seq(RowsVisitor {
+            expected_width: self.expected_width,
+        })
+    }
+}
+
+struct RowSeed {
+    expected_width: usize,
+    row_index: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for RowSeed {
+    type Value = Vec<f32>;
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct RowVisitor {
+            expected_width: usize,
+            row_index: usize,
+        }
+
+        impl<'de> Visitor<'de> for RowVisitor {
+            type Value = Vec<f32>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an array of numbers")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut row = Vec::new();
+                while let Some(value) = seq.next_element::<f64>()? {
+                    if row.len() >= self.expected_width {
+                        return Err(de::Error::custom(format!(
+                            "row {} has more than {} numbers",
+                            self.row_index, self.expected_width
+                        )));
+                    }
+                    row.push(value as f32);
+                }
+                if row.len() != self.expected_width {
+                    return Err(de::Error::custom(format!(
+                        "row {} has {} numbers, expected {}",
+                        self.row_index,
+                        row.len(),
+                        self.expected_width
+                    )));
+                }
+                Ok(row)
+            }
+        }
+
+        deserializer.deserialize_seq(RowVisitor {
+            expected_width: self.expected_width,
+            row_index: self.row_index,
+        })
+    }
+}
+
+fn read_rows(path: &str, expected_width: usize) -> Result<Vec<Vec<f32>>> {
     let text = fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
-    let rows: Vec<Vec<f64>> =
-        serde_json::from_str(&text).context("input.json must be an array of rows")?;
-    let rows: Vec<Vec<f32>> = rows
-        .into_iter()
-        .map(|row| row.into_iter().map(|value| value as f32).collect())
-        .collect();
+    let mut deserializer = serde_json::Deserializer::from_str(&text);
+    let rows = RowsSeed { expected_width }
+        .deserialize(&mut deserializer)
+        .context("input.json must be an array of rows")?;
+    deserializer
+        .end()
+        .context("input.json must be an array of rows")?;
     ensure_finite_rows("input.json", &rows)?;
     Ok(rows)
 }
@@ -88,7 +191,7 @@ fn attn(model: &str, config_path: &str, layer: &str, input_path: &str) -> Result
     let c_attn_bias = tensor(&tensors, &format!("{prefix}.c_attn.bias"))?;
     let c_proj_weight = tensor(&tensors, &format!("{prefix}.c_proj.weight"))?;
     let c_proj_bias = tensor(&tensors, &format!("{prefix}.c_proj.bias"))?;
-    let rows = read_rows(input_path)?;
+    let rows = read_rows(input_path, config.n_embd)?;
     let mut cache = LayerCache::new(config.n_head)?;
     let outputs = attention(
         &rows,
@@ -114,7 +217,7 @@ fn block(model: &str, config_path: &str, layer: &str, input_path: &str) -> Resul
     }
     let tensors = load_tensors(model)?;
     validate_block_layer(&config, &tensors, layer)?;
-    let rows = read_rows(input_path)?;
+    let rows = read_rows(input_path, config.n_embd)?;
     let mut cache = LayerCache::new(config.n_head)?;
     let outputs = block_layer(&rows, &tensors, layer, &config, &mut cache)?;
     ensure_finite_rows("block", &outputs)?;

@@ -80,6 +80,8 @@ explicit error.
   prompt length plus `count - 1` must fit the model's position limit (the last
   generated token needs no forward pass). `-h`/`--help` prints usage.
 - Inputs and outputs are token IDs (there is no tokenizer bundled).
+- `attn` and `block` parse `input.json` row by row and stop as soon as a row
+  exceeds the model's embedding width.
 
 ## Quick start
 
@@ -159,7 +161,8 @@ src/
   requires `lm_head.weight`; explicit `true` uses the embeddings. Only default
   RoPE is implemented: `rope_parameters.rope_theta` is honored, while
   non-default RoPE variants, unknown RoPE settings, conflicting type aliases,
-  and conflicting `rope_theta` declarations are rejected.
+  and conflicting `rope_theta` declarations (compared at `f64` precision) are
+  rejected.
 - `Model::logits` starts a new sequence (resetting caches); `Model::step` may
   only follow it and derives the position from internal cache state.
 - The prompt runs through the blocks once, then each generated token runs a
@@ -178,8 +181,8 @@ src/
 - safetensors headers are validated before any tensor is decoded: duplicate
   names, duplicate descriptor fields, non-string or duplicate metadata,
   overlapping ranges, gaps, trailing bytes, and shape/length mismatches are
-  rejected. `I32` tensors retain their original integers for `inspect` and
-  convert to `f32` lazily only when inference reads their values.
+  rejected. `I32` tensors keep shared raw bytes for exact `inspect` integers
+  and convert to `f32` lazily only when inference reads their values.
 - The dot product accumulates eight lanes so the compiler vectorizes it;
   decoding stays single-threaded because the matvecs are memory-bandwidth
   bound (threading the vocabulary projection measured no gain). Vocabulary
@@ -192,12 +195,12 @@ src/
 
 ## Tests
 
-`cargo test` runs 154 unit tests across the modules — safetensors parsing
+`cargo test` runs 155 unit tests across the modules — safetensors parsing
 (dtypes, alignment, duplicate keys/fields, metadata, range coverage, shape
 and bounds handling), math kernels, sampling (including large uniform
 vocabularies), config detection/validation for both families, GPT-2 and
 Llama/Qwen forward passes (including step-by-step vs full-sequence KV-cache
-equivalence and state contracts), and the shared generation loop — plus 17 CLI
+equivalence and state contracts), and the shared generation loop — plus 18 CLI
 integration tests in `tests/cli.rs` that run the binary against `sample/` and
 `sample/llama/`. The Llama/Qwen forward pass and the `sample/llama/` logits
 were checked against an independent float64 NumPy implementation (max abs diff
