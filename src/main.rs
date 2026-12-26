@@ -15,6 +15,10 @@ struct Tensor {
 
 fn load_tensors(path: &str) -> Result<HashMap<String, Tensor>> {
     let file = fs::read(path).with_context(|| format!("reading {path}"))?;
+    parse_tensors(&file).with_context(|| format!("parsing {path}"))
+}
+
+fn parse_tensors(file: &[u8]) -> Result<HashMap<String, Tensor>> {
     let (len_bytes, rest) = file
         .split_first_chunk::<8>()
         .context("file shorter than the 8-byte header length")?;
@@ -1084,5 +1088,150 @@ mod tests {
         for (position, &id) in ids.iter().enumerate() {
             assert_eq!(embed_row(id, position, &wte, &wpe).unwrap(), rows[position]);
         }
+    }
+
+    fn safetensors_bytes(header: serde_json::Value, data: &[u8]) -> Vec<u8> {
+        let header_bytes = serde_json::to_vec(&header).unwrap();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&header_bytes);
+        bytes.extend_from_slice(data);
+        bytes
+    }
+
+    #[test]
+    fn parse_tensors_reads_f32_and_i32_tensors() {
+        let mut data = Vec::new();
+        for value in [1.0f32, 2.0, 3.0, 4.0] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in [1i32, -2, 3] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        let header = serde_json::json!({
+            "weights": {"dtype": "F32", "shape": [2, 2], "data_offsets": [0, 16]},
+            "ids": {"dtype": "I32", "shape": [1, 3], "data_offsets": [16, 28]},
+        });
+        let tensors = parse_tensors(&safetensors_bytes(header, &data)).unwrap();
+        let weights = tensors.get("weights").unwrap();
+        assert_eq!(weights.dtype, "F32");
+        assert_eq!(weights.shape, vec![2, 2]);
+        assert_eq!(row(weights, 1).unwrap(), &[3.0, 4.0]);
+        let ids = tensors.get("ids").unwrap();
+        assert_eq!(ids.dtype, "I32");
+        assert_eq!(row(ids, 0).unwrap(), &[1.0, -2.0, 3.0]);
+    }
+
+    #[test]
+    fn parse_tensors_rejects_short_file() {
+        let error = parse_tensors(b"abc").unwrap_err().to_string();
+        assert!(error.contains("8-byte header length"), "{error}");
+    }
+
+    #[test]
+    fn parse_tensors_rejects_truncated_header() {
+        let mut bytes = 100u64.to_le_bytes().to_vec();
+        bytes.extend_from_slice(b"{}");
+        let error = parse_tensors(&bytes).unwrap_err().to_string();
+        assert!(
+            error.contains("shorter than the declared header"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn parse_tensors_rejects_invalid_header_json() {
+        let mut bytes = 2u64.to_le_bytes().to_vec();
+        bytes.extend_from_slice(b"[]");
+        let error = parse_tensors(&bytes).unwrap_err().to_string();
+        assert!(error.contains("header is not valid JSON"), "{error}");
+    }
+
+    #[test]
+    fn parse_tensors_rejects_unsupported_dtype() {
+        let header = serde_json::json!({
+            "weights": {"dtype": "F64", "shape": [1], "data_offsets": [0, 8]},
+        });
+        let error = parse_tensors(&safetensors_bytes(header, &[0u8; 8]))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unsupported dtype F64"), "{error}");
+    }
+
+    #[test]
+    fn parse_tensors_rejects_partial_f32_data() {
+        let header = serde_json::json!({
+            "weights": {"dtype": "F32", "shape": [1], "data_offsets": [0, 3]},
+        });
+        let error = parse_tensors(&safetensors_bytes(header, &[0u8; 3]))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("not a multiple of 4 bytes"), "{error}");
+    }
+
+    #[test]
+    fn parse_tensors_rejects_out_of_bounds_offsets() {
+        let header = serde_json::json!({
+            "weights": {"dtype": "F32", "shape": [2], "data_offsets": [0, 16]},
+        });
+        let error = parse_tensors(&safetensors_bytes(header, &[0u8; 4]))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("data range out of bounds"), "{error}");
+    }
+
+    #[test]
+    fn parse_tokens_defaults_to_greedy_with_full_top_p() {
+        let tokens = parse_tokens(r#"{"count": 4}"#).unwrap();
+        assert_eq!(tokens.count, 4);
+        assert_eq!(tokens.temperature, None);
+        assert_eq!(tokens.top_p, 1.0);
+    }
+
+    #[test]
+    fn parse_tokens_reads_sampling_options() {
+        let tokens = parse_tokens(r#"{"count": 2, "temperature": 0.8, "top_p": 0.9}"#).unwrap();
+        assert_eq!(tokens.count, 2);
+        assert_eq!(tokens.temperature, Some(0.8));
+        assert_eq!(tokens.top_p, 0.9);
+    }
+
+    #[test]
+    fn parse_tokens_rejects_zero_temperature() {
+        let error = parse_tokens(r#"{"count": 2, "temperature": 0}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("temperature must be a positive number"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn parse_tokens_rejects_negative_temperature() {
+        let error = parse_tokens(r#"{"count": 2, "temperature": -0.5}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("temperature must be a positive number"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn parse_tokens_rejects_invalid_top_p() {
+        for top_p in ["0", "1.5"] {
+            let text = format!(r#"{{"count": 2, "temperature": 0.8, "top_p": {top_p}}}"#);
+            let error = parse_tokens(&text).unwrap_err().to_string();
+            assert!(error.contains("top_p must be in (0, 1]"), "{error}");
+        }
+    }
+
+    #[test]
+    fn parse_tokens_rejects_missing_count() {
+        let error = parse_tokens(r#"{"temperature": 0.8}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("missing count"), "{error}");
     }
 }
