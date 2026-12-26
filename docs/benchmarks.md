@@ -1,5 +1,20 @@
 # CPU benchmarks
 
+## Generation speed
+
+Tinfer generates one token at a time after it processes the prompt.
+To get tokens per second, divide 1,000 by the median milliseconds per
+token. Higher rates mean faster generation.
+
+| Model | Before (tokens/s) | After (tokens/s) | Estimated time for 100 tokens |
+| --- | ---: | ---: | --- |
+| Synthetic GPT-2 small | 101.01 | 100.91 | 0.990 s to 0.991 s |
+| Qwen3-0.6B | 21.34 | 21.58 | 4.685 s to 4.634 s |
+
+At those rates, Qwen3 would save about **0.05 seconds per 100 tokens**.
+These estimates assume a steady rate and exclude model loading and prompt
+processing. The benchmark measured shorter runs.
+
 ## Decode time
 
 The benchmark alternated runs of the starting and final release binaries
@@ -25,8 +40,10 @@ improve performance.
 ## Memory use
 
 Tinfer can read aligned `F32` tensors directly from the file buffer.
-On the 497.77 MB synthetic GPT-2 checkpoint, this reduced the peak working
-set from about 954 MB to 488 MiB.
+On the 497.77 MB synthetic GPT-2 checkpoint, this reduced peak RAM from
+about 954 MB to 488 MiB (about 512 MB). That's **about 46% less RAM**.
+This comparison measures the effect of reading weights in place, separate
+from the timing comparison above.
 
 For `F16` and `BF16` checkpoints, the original file buffer and the expanded
 `f32` weights can coexist during loading. A two-byte weight then needs

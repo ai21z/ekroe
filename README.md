@@ -64,15 +64,17 @@ set a temperature and supply one random number per token on stdin.
 
 ## CPU performance
 
-These runs used an AMD Ryzen 9 9900X and a four-token prompt.
+We measured how many tokens Tinfer generated per second on a single
+thread of an AMD Ryzen 9 9900X. Both builds used the same four-token prompt.
 
-| Model | Median decode time | Peak working set |
-| --- | ---: | ---: |
-| Synthetic GPT-2 small (`F32`) | 9.91 ms/token | 488 MiB |
-| Qwen3-0.6B (`BF16`) | 46.34 ms/token | 4306 MiB |
+| Model | Before (tokens/s) | After (tokens/s) | Change |
+| --- | ---: | ---: | --- |
+| Synthetic GPT-2 small (`F32`) | 101.01 | 100.91 | Within normal variation |
+| Qwen3-0.6B (`BF16`) | 21.34 | 21.58 | 1.1% faster |
 
-See [Benchmarks](docs/benchmarks.md) for the trial counts, build
-comparisons and why the BF16 model needs extra memory.
+The bigger improvement was memory use. Reading GPT-2 weights in place
+cut peak RAM by **about 46%**, from roughly 954 MB to 512 MB.
+See [Benchmarks](docs/benchmarks.md) for the measurements and test setup.
 
 ## Documentation
 
