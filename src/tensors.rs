@@ -1,0 +1,494 @@
+use std::collections::HashMap;
+use std::fmt;
+use std::fs;
+use std::sync::Arc;
+
+use anyhow::{Context, Result, anyhow, bail};
+
+pub enum Storage {
+    Owned(Vec<f32>),
+    Shared {
+        bytes: Arc<Vec<u8>>,
+        offset: usize,
+        len: usize,
+    },
+}
+
+impl fmt::Debug for Storage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Owned(values) => f.debug_tuple("Owned").field(&values.len()).finish(),
+            Self::Shared { bytes, offset, len } => f
+                .debug_struct("Shared")
+                .field("bytes_len", &bytes.len())
+                .field("offset", offset)
+                .field("len", len)
+                .finish(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Tensor {
+    pub dtype: String,
+    pub shape: Vec<u64>,
+    pub storage: Storage,
+}
+
+impl Tensor {
+    pub fn values(&self) -> Result<&[f32]> {
+        match &self.storage {
+            Storage::Owned(values) => Ok(values),
+            Storage::Shared { bytes, offset, len } => {
+                let slice = bytes
+                    .get(*offset..*offset + *len * size_of::<f32>())
+                    .context("tensor data is out of bounds")?;
+                bytemuck::try_cast_slice(slice)
+                    .map_err(|error| anyhow!("tensor data cannot be read as f32: {error}"))
+            }
+        }
+    }
+}
+
+pub fn load_tensors(path: &str) -> Result<HashMap<String, Tensor>> {
+    let file = Arc::new(fs::read(path).with_context(|| format!("reading {path}"))?);
+    parse_tensors(file).with_context(|| format!("parsing {path}"))
+}
+
+pub fn parse_tensors(file: Arc<Vec<u8>>) -> Result<HashMap<String, Tensor>> {
+    let (len_bytes, rest) = file
+        .split_first_chunk::<8>()
+        .context("file shorter than the 8-byte header length")?;
+    let header_len = usize::try_from(u64::from_le_bytes(*len_bytes))
+        .context("header length does not fit in usize")?;
+    let (header_bytes, data) = rest
+        .split_at_checked(header_len)
+        .context("file shorter than the declared header")?;
+    let header: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(header_bytes).context("header is not valid JSON")?;
+    let data_start = file.len() - data.len();
+
+    let mut tensors = HashMap::new();
+    for (name, info) in &header {
+        if name == "__metadata__" {
+            continue;
+        }
+        let dtype = info["dtype"]
+            .as_str()
+            .with_context(|| format!("tensor {name}: invalid dtype"))?
+            .to_string();
+        let shape = info["shape"]
+            .as_array()
+            .with_context(|| format!("tensor {name}: invalid shape"))?
+            .iter()
+            .map(|dim| dim.as_u64().context("shape dimension is not an integer"))
+            .collect::<Result<Vec<u64>>>()?;
+        let offsets = info["data_offsets"]
+            .as_array()
+            .with_context(|| format!("tensor {name}: invalid data_offsets"))?;
+        let [start, end] = match offsets.as_slice() {
+            [start, end] => [
+                usize::try_from(start.as_u64().context("invalid start offset")?)
+                    .context("start offset does not fit in usize")?,
+                usize::try_from(end.as_u64().context("invalid end offset")?)
+                    .context("end offset does not fit in usize")?,
+            ],
+            _ => bail!("tensor {name}: data_offsets must have two values"),
+        };
+        let bytes = data
+            .get(start..end)
+            .with_context(|| format!("tensor {name}: data range out of bounds"))?;
+        let (storage, elements) = match dtype.as_str() {
+            "F32" => {
+                let (chunks, remainder) = bytes.as_chunks::<4>();
+                if !remainder.is_empty() {
+                    bail!("tensor {name}: data length is not a multiple of 4 bytes");
+                }
+                let storage = if bytemuck::try_cast_slice::<u8, f32>(bytes).is_ok() {
+                    Storage::Shared {
+                        bytes: Arc::clone(&file),
+                        offset: data_start + start,
+                        len: chunks.len(),
+                    }
+                } else {
+                    Storage::Owned(
+                        chunks
+                            .iter()
+                            .map(|chunk| f32::from_bits(u32::from_le_bytes(*chunk)))
+                            .collect(),
+                    )
+                };
+                (storage, chunks.len())
+            }
+            "I32" => {
+                let (chunks, remainder) = bytes.as_chunks::<4>();
+                if !remainder.is_empty() {
+                    bail!("tensor {name}: data length is not a multiple of 4 bytes");
+                }
+                let values = chunks
+                    .iter()
+                    .map(|chunk| (u32::from_le_bytes(*chunk) as i32) as f32)
+                    .collect();
+                (Storage::Owned(values), chunks.len())
+            }
+            "F16" => {
+                let (chunks, remainder) = bytes.as_chunks::<2>();
+                if !remainder.is_empty() {
+                    bail!("tensor {name}: data length is not a multiple of 2 bytes");
+                }
+                let values = chunks
+                    .iter()
+                    .map(|chunk| f16_to_f32(u16::from_le_bytes(*chunk)))
+                    .collect();
+                (Storage::Owned(values), chunks.len())
+            }
+            "BF16" => {
+                let (chunks, remainder) = bytes.as_chunks::<2>();
+                if !remainder.is_empty() {
+                    bail!("tensor {name}: data length is not a multiple of 2 bytes");
+                }
+                let values = chunks
+                    .iter()
+                    .map(|chunk| f32::from_bits(u32::from(u16::from_le_bytes(*chunk)) << 16))
+                    .collect();
+                (Storage::Owned(values), chunks.len())
+            }
+            other => bail!("tensor {name}: unsupported dtype {other}"),
+        };
+        let expected = shape
+            .iter()
+            .try_fold(1u64, |count, &dim| count.checked_mul(dim))
+            .with_context(|| format!("tensor {name}: shape {shape:?} is too large"))?;
+        let elements =
+            u64::try_from(elements).context("tensor element count does not fit in u64")?;
+        if elements != expected {
+            bail!(
+                "tensor {name}: data holds {elements} values but shape {shape:?} needs {expected}"
+            );
+        }
+        tensors.insert(
+            name.clone(),
+            Tensor {
+                dtype,
+                shape,
+                storage,
+            },
+        );
+    }
+    Ok(tensors)
+}
+
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exponent = u32::from((bits >> 10) & 0x1f);
+    let fraction = u32::from(bits & 0x03ff);
+    let value = match exponent {
+        0 if fraction == 0 => sign,
+        0 => {
+            let mut fraction = fraction;
+            let mut shift = 0u32;
+            while fraction & 0x0400 == 0 {
+                fraction <<= 1;
+                shift += 1;
+            }
+            sign | ((113 - shift) << 23) | ((fraction & 0x03ff) << 13)
+        }
+        0x1f => sign | 0x7f80_0000 | (fraction << 13),
+        _ => sign | ((exponent + 112) << 23) | (fraction << 13),
+    };
+    f32::from_bits(value)
+}
+
+pub fn inspect(path: &str) -> Result<String> {
+    let tensors = load_tensors(path)?;
+    let mut entries: Vec<(&str, &Tensor)> = tensors
+        .iter()
+        .map(|(name, tensor)| (name.as_str(), tensor))
+        .collect();
+    entries.sort_unstable_by_key(|(name, _)| *name);
+    let summaries = entries
+        .into_iter()
+        .map(|(name, tensor)| -> Result<serde_json::Value> {
+            let values = tensor.values()?;
+            let first = &values[..values.len().min(4)];
+            Ok(serde_json::json!({
+                "name": name,
+                "dtype": tensor.dtype,
+                "shape": tensor.shape,
+                "first": first,
+            }))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    serde_json::to_string(&summaries).context("serializing tensor summary to JSON")
+}
+
+pub fn columns(tensor: &Tensor) -> Result<usize> {
+    let [_, cols] = tensor.shape.as_slice() else {
+        bail!("expected a two-dimensional tensor");
+    };
+    usize::try_from(*cols).context("column count does not fit in usize")
+}
+
+pub fn row_count(tensor: &Tensor) -> Result<usize> {
+    let [rows, _] = tensor.shape.as_slice() else {
+        bail!("expected a two-dimensional tensor");
+    };
+    usize::try_from(*rows).context("row count does not fit in usize")
+}
+
+pub fn row(tensor: &Tensor, index: usize) -> Result<&[f32]> {
+    let width = columns(tensor)?;
+    let start = index.checked_mul(width).context("row offset overflow")?;
+    let end = start.checked_add(width).context("row end overflow")?;
+    tensor
+        .values()?
+        .get(start..end)
+        .with_context(|| format!("row {index} out of bounds"))
+}
+
+pub fn tensor<'a>(tensors: &'a HashMap<String, Tensor>, name: &str) -> Result<&'a Tensor> {
+    tensors.get(name).with_context(|| format!("missing {name}"))
+}
+
+#[cfg(test)]
+pub fn test_tensor(shape: Vec<u64>, values: Vec<f32>) -> Tensor {
+    Tensor {
+        dtype: "F32".to_string(),
+        shape,
+        storage: Storage::Owned(values),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use test_tensor as tensor;
+
+    fn safetensors_bytes(header: serde_json::Value, data: &[u8]) -> Vec<u8> {
+        let header_bytes = serde_json::to_vec(&header).unwrap();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&header_bytes);
+        bytes.extend_from_slice(data);
+        bytes
+    }
+
+    fn safetensors_bytes_with_alignment(
+        header: &serde_json::Value,
+        data: &[u8],
+        aligned: bool,
+    ) -> Vec<u8> {
+        let header_bytes = serde_json::to_vec(header).unwrap();
+        for pad in 0..4 {
+            let header_len = header_bytes.len() + pad;
+            let mut bytes = Vec::with_capacity(8 + header_len + data.len());
+            bytes.extend_from_slice(&(header_len as u64).to_le_bytes());
+            bytes.extend_from_slice(&header_bytes);
+            bytes.extend(std::iter::repeat_n(b' ', pad));
+            let is_aligned =
+                (bytes.as_ptr() as usize + bytes.len()).is_multiple_of(std::mem::align_of::<f32>());
+            if is_aligned == aligned {
+                bytes.extend_from_slice(data);
+                return bytes;
+            }
+        }
+        unreachable!("padding of 0..4 bytes covers every alignment");
+    }
+
+    #[test]
+    fn columns_reads_second_dimension() {
+        let t = tensor(vec![2, 3], vec![0.0; 6]);
+        assert_eq!(columns(&t).unwrap(), 3);
+    }
+
+    #[test]
+    fn columns_rejects_non_2d() {
+        let t = tensor(vec![3], vec![0.0; 3]);
+        assert!(columns(&t).is_err());
+    }
+
+    #[test]
+    fn row_returns_expected_slice() {
+        let t = tensor(vec![2, 2], vec![1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(row(&t, 1).unwrap(), &[3.0, 4.0]);
+    }
+
+    #[test]
+    fn row_rejects_out_of_bounds() {
+        let t = tensor(vec![2, 2], vec![1.0, 2.0, 3.0, 4.0]);
+        assert!(row(&t, 2).is_err());
+    }
+
+    #[test]
+    fn row_rejects_overflow() {
+        let t = tensor(vec![2, 2], vec![1.0, 2.0, 3.0, 4.0]);
+        assert!(row(&t, usize::MAX).is_err());
+    }
+
+    #[test]
+    fn parse_tensors_reads_f32_and_i32_tensors() {
+        let mut data = Vec::new();
+        for value in [1.0f32, 2.0, 3.0, 4.0] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in [1i32, -2, 3] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        let header = serde_json::json!({
+            "weights": {"dtype": "F32", "shape": [2, 2], "data_offsets": [0, 16]},
+            "ids": {"dtype": "I32", "shape": [1, 3], "data_offsets": [16, 28]},
+        });
+        let tensors = parse_tensors(Arc::new(safetensors_bytes(header, &data))).unwrap();
+        let weights = tensors.get("weights").unwrap();
+        assert_eq!(weights.dtype, "F32");
+        assert_eq!(weights.shape, vec![2, 2]);
+        assert_eq!(row(weights, 1).unwrap(), &[3.0, 4.0]);
+        let ids = tensors.get("ids").unwrap();
+        assert_eq!(ids.dtype, "I32");
+        assert_eq!(row(ids, 0).unwrap(), &[1.0, -2.0, 3.0]);
+    }
+
+    #[test]
+    fn parse_tensors_borrows_aligned_f32_data() {
+        let header = serde_json::json!({
+            "weights": {"dtype": "F32", "shape": [1, 2], "data_offsets": [0, 8]},
+        });
+        let mut data = Vec::new();
+        for value in [1.5f32, -2.5] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        let bytes = safetensors_bytes_with_alignment(&header, &data, true);
+        let tensors = parse_tensors(Arc::new(bytes)).unwrap();
+        let weights = tensors.get("weights").unwrap();
+        assert!(matches!(weights.storage, Storage::Shared { .. }));
+        assert_eq!(row(weights, 0).unwrap(), &[1.5, -2.5]);
+    }
+
+    #[test]
+    fn parse_tensors_copies_misaligned_f32_data() {
+        let header = serde_json::json!({
+            "weights": {"dtype": "F32", "shape": [1, 2], "data_offsets": [0, 8]},
+        });
+        let mut data = Vec::new();
+        for value in [1.5f32, -2.5] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        let bytes = safetensors_bytes_with_alignment(&header, &data, false);
+        let tensors = parse_tensors(Arc::new(bytes)).unwrap();
+        let weights = tensors.get("weights").unwrap();
+        assert!(matches!(weights.storage, Storage::Owned(_)));
+        assert_eq!(row(weights, 0).unwrap(), &[1.5, -2.5]);
+    }
+
+    #[test]
+    fn parse_tensors_rejects_short_file() {
+        let error = parse_tensors(Arc::new(b"abc".to_vec()))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("8-byte header length"), "{error}");
+    }
+
+    #[test]
+    fn parse_tensors_rejects_truncated_header() {
+        let mut bytes = 100u64.to_le_bytes().to_vec();
+        bytes.extend_from_slice(b"{}");
+        let error = parse_tensors(Arc::new(bytes)).unwrap_err().to_string();
+        assert!(
+            error.contains("shorter than the declared header"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn parse_tensors_rejects_invalid_header_json() {
+        let mut bytes = 2u64.to_le_bytes().to_vec();
+        bytes.extend_from_slice(b"[]");
+        let error = parse_tensors(Arc::new(bytes)).unwrap_err().to_string();
+        assert!(error.contains("header is not valid JSON"), "{error}");
+    }
+
+    #[test]
+    fn parse_tensors_rejects_unsupported_dtype() {
+        let header = serde_json::json!({
+            "weights": {"dtype": "F64", "shape": [1], "data_offsets": [0, 8]},
+        });
+        let error = parse_tensors(Arc::new(safetensors_bytes(header, &[0u8; 8])))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unsupported dtype F64"), "{error}");
+    }
+
+    #[test]
+    fn parse_tensors_rejects_partial_f32_data() {
+        let header = serde_json::json!({
+            "weights": {"dtype": "F32", "shape": [1], "data_offsets": [0, 3]},
+        });
+        let error = parse_tensors(Arc::new(safetensors_bytes(header, &[0u8; 3])))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("not a multiple of 4 bytes"), "{error}");
+    }
+
+    #[test]
+    fn parse_tensors_rejects_out_of_bounds_offsets() {
+        let header = serde_json::json!({
+            "weights": {"dtype": "F32", "shape": [2], "data_offsets": [0, 16]},
+        });
+        let error = parse_tensors(Arc::new(safetensors_bytes(header, &[0u8; 4])))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("data range out of bounds"), "{error}");
+    }
+
+    #[test]
+    fn parse_tensors_rejects_shape_mismatch() {
+        let header = serde_json::json!({
+            "weights": {"dtype": "F32", "shape": [2, 2], "data_offsets": [0, 12]},
+        });
+        let error = parse_tensors(Arc::new(safetensors_bytes(header, &[0u8; 12])))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("data holds 3 values"), "{error}");
+        assert!(error.contains("shape [2, 2] needs 4"), "{error}");
+    }
+
+    #[test]
+    fn f16_to_f32_matches_known_values() {
+        assert_eq!(f16_to_f32(0x0000), 0.0);
+        assert_eq!(f16_to_f32(0x8000).to_bits(), (-0.0f32).to_bits());
+        assert_eq!(f16_to_f32(0x3c00), 1.0);
+        assert_eq!(f16_to_f32(0xbc00), -1.0);
+        assert_eq!(f16_to_f32(0x4000), 2.0);
+        assert_eq!(f16_to_f32(0x7bff), 65504.0);
+        assert_eq!(f16_to_f32(0x0001), 2.0f32.powi(-24));
+        assert_eq!(f16_to_f32(0x03ff), 1023.0 * 2.0f32.powi(-24));
+        assert!(f16_to_f32(0x7c00).is_infinite() && f16_to_f32(0x7c00) > 0.0);
+        assert!(f16_to_f32(0xfc00).is_infinite() && f16_to_f32(0xfc00) < 0.0);
+        assert!(f16_to_f32(0x7e00).is_nan());
+    }
+
+    #[test]
+    fn parse_tensors_reads_f16_and_bf16_tensors() {
+        let mut data = Vec::new();
+        for bits in [0x3c00u16, 0x4000, 0xbc00] {
+            data.extend_from_slice(&bits.to_le_bytes());
+        }
+        for bits in [0x3f80u16, 0x4000, 0xc000] {
+            data.extend_from_slice(&bits.to_le_bytes());
+        }
+        let header = serde_json::json!({
+            "half": {"dtype": "F16", "shape": [1, 3], "data_offsets": [0, 6]},
+            "brain": {"dtype": "BF16", "shape": [1, 3], "data_offsets": [6, 12]},
+        });
+        let tensors = parse_tensors(Arc::new(safetensors_bytes(header, &data))).unwrap();
+        assert_eq!(
+            row(tensors.get("half").unwrap(), 0).unwrap(),
+            &[1.0, 2.0, -1.0]
+        );
+        assert_eq!(
+            row(tensors.get("brain").unwrap(), 0).unwrap(),
+            &[1.0, 2.0, -2.0]
+        );
+    }
+}

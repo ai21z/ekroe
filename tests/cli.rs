@@ -17,6 +17,21 @@ const SAMPLE_LOGITS: [f32; 12] = [
     0.033231378,
 ];
 
+const LLAMA_SAMPLE_LOGITS: [f32; 12] = [
+    3.0613587,
+    1.8224746,
+    -0.042746305,
+    -2.8513837,
+    0.61215746,
+    -1.611825,
+    -0.66464454,
+    -1.791574,
+    2.7510638,
+    1.9294745,
+    -0.18231425,
+    -0.09020532,
+];
+
 fn sample(name: &str) -> String {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("sample")
@@ -76,6 +91,53 @@ fn generate_greedy_matches_sample_model() {
     assert!(output.status.success(), "stderr: {}", stderr(&output));
     let generated: Vec<usize> = serde_json::from_str(&stdout(&output)).expect("generated JSON");
     assert_eq!(generated, vec![1, 1, 1, 4]);
+}
+
+#[test]
+fn logits_match_llama_sample_model() {
+    let output = run(&[
+        "logits",
+        &sample("llama/model.safetensors"),
+        &sample("llama/config.json"),
+        &sample("llama/ids.json"),
+    ]);
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    let logits: Vec<f32> = serde_json::from_str(&stdout(&output)).expect("logits JSON");
+    assert_eq!(logits.len(), LLAMA_SAMPLE_LOGITS.len());
+    for (got, want) in logits.iter().zip(LLAMA_SAMPLE_LOGITS) {
+        assert!((got - want).abs() < 1e-5, "got {got}, want {want}");
+    }
+}
+
+#[test]
+fn generate_greedy_matches_llama_sample_model() {
+    let output = run(&[
+        "generate",
+        &sample("llama/model.safetensors"),
+        &sample("llama/config.json"),
+        &sample("llama/ids.json"),
+        &sample("llama/tokens.json"),
+    ]);
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    let generated: Vec<usize> = serde_json::from_str(&stdout(&output)).expect("generated JSON");
+    assert_eq!(generated, vec![0, 0, 0, 0]);
+}
+
+#[test]
+fn gpt2_only_commands_reject_llama_configs() {
+    let output = run(&[
+        "attn",
+        &sample("llama/model.safetensors"),
+        &sample("llama/config.json"),
+        "0",
+        &sample("llama/ids.json"),
+    ]);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("only supports GPT-2 configs"),
+        "stderr: {}",
+        stderr(&output)
+    );
 }
 
 #[test]

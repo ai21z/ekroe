@@ -1,15 +1,40 @@
-# GPT-2 Inference Engine in Rust
+# Transformer Inference Engine in Rust
 
 [![CI](https://github.com/ai21z/gpt2-inference-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/ai21z/gpt2-inference-engine/actions/workflows/ci.yml)
 
-A GPT-2 inference engine written from scratch in Rust, with no ML libraries —
-dependencies are limited to `serde`/`serde_json` for JSON, `anyhow` for errors,
-and `bytemuck` for zero-copy `f32` views.
+A decoder-only transformer inference engine written from scratch in Rust, with
+no ML libraries — dependencies are limited to `serde`/`serde_json` for JSON,
+`anyhow` for errors, and `bytemuck` for zero-copy `f32` views.
 
-It loads real `safetensors` weights and runs the GPT-2 forward pass by hand:
-token + position embeddings, layer norm, causal multi-head self-attention with
-a KV cache, GELU MLP, residual connections, final layer norm, and logits over
-the vocabulary. Decoding is greedy argmax or temperature + top-p sampling.
+It loads Hugging Face `safetensors` weights and runs the forward pass by hand
+for two model families:
+
+- **GPT-2** — learned position embeddings, LayerNorm, Conv1D QKV projection,
+  GELU MLP, output head tied to `wte`.
+- **Llama / Qwen-style dense decoders** (Llama, Qwen2, Qwen2.5, Qwen3) —
+  RMSNorm, rotary position embeddings (RoPE), grouped-query attention (GQA),
+  SwiGLU MLP, optional q/k/v biases, optional Qwen3 q/k norms, tied or untied
+  `lm_head`.
+
+Decoding is greedy argmax or temperature + top-p sampling, with a per-layer KV
+cache for incremental generation.
+
+## Supported architectures
+
+| | GPT-2 | Llama / Qwen (dense) |
+| --- | --- | --- |
+| Config keys | `n_embd`, `n_head`, `n_layer`, optional `n_positions`, `vocab_size` | `hidden_size`, `num_attention_heads`, `num_key_value_heads`, `num_hidden_layers`, `intermediate_size`, optional `head_dim`, `rms_norm_eps`, `rope_theta`, `max_position_embeddings`, `vocab_size` |
+| Normalization | LayerNorm (`eps = 1e-5`) | RMSNorm (`rms_norm_eps`) |
+| Positions | learned `wpe` | RoPE, half-split pairs, `rope_theta` |
+| Attention | multi-head, fused QKV (`c_attn`) | grouped-query (`num_key_value_heads`), separate q/k/v/o projections, optional biases |
+| MLP | `c_fc` → GELU (tanh) → `c_proj` | SwiGLU: `gate`/`up` → SiLU(gate) × up → `down` |
+| Weight layout | Conv1D `[in, out]` | `nn.Linear` `[out, in]` |
+| Output head | `wte` rows | `lm_head.weight`, or `model.embed_tokens.weight` when tied |
+| Tensor names | `wte.weight`, `wpe.weight`, `h.{i}.*`, `ln_f.*` | `model.embed_tokens.weight`, `model.layers.{i}.*`, `model.norm.weight` |
+
+Architecture is auto-detected from `config.json` (`n_embd` → GPT-2,
+`hidden_size` → Llama/Qwen); mixture-of-experts configs are rejected with an
+explicit error.
 
 ## What the engine does
 
@@ -17,19 +42,18 @@ the vocabulary. Decoding is greedy argmax or temperature + top-p sampling.
   `F32`/`I32`/`F16`/`BF16`, validates data length against each tensor's shape,
   views aligned `F32` tensors zero-copy, and reports errors that name the
   offending tensor.
-- **Embeddings**: `wte[id] + wpe[position]` for every input token.
-- **Layer norm**: mean/variance normalization with learned weight and bias
-  (`eps = 1e-5`).
-- **Causal multi-head self-attention**: fused QKV projection against GPT-2's
-  Conv1D weight layout (`[in, out]`), scaled dot-product attention per head,
-  causal masking via an append-only per-layer KV cache, output projection.
-- **Transformer block**: pre-norm residual connections around attention and the
-  MLP.
-- **GELU MLP**: `c_fc` (4x expansion), tanh-approximate GELU, `c_proj`.
-- **Logits**: final layer norm, then a dot product of the last hidden state
-  against each row of `wte`.
-- **Decoding**: greedy argmax, or temperature + nucleus (top-p) sampling driven
+- **Causal attention**: every model appends each token's key/value to a
+  per-layer cache and attends only to what is already cached, so future
+  positions are never visible; scaled dot products use the vectorized `dot`.
+- **Decoder blocks**: pre-norm residual connections around attention and the
+  MLP; optional Qwen3 per-head q/k RMSNorm; grouped-query head mapping
+  (`head / (n_heads / n_kv_heads)`).
+- **Logits**: final normalization, then a dot product of the last hidden state
+  against every row of the output head.
+- **Decoding**: greedy argmax or temperature + nucleus (top-p) sampling driven
   by caller-supplied random numbers; incremental steps reuse the KV cache.
+- **Validation**: tensor shapes, config dimensions, vocabulary, and position
+  limits are checked up front with errors that name the tensor and index.
 
 ## CLI
 
@@ -42,18 +66,19 @@ the vocabulary. Decoding is greedy argmax or temperature + top-p sampling.
 | `logits` | `<model.safetensors> <config.json> <ids.json>` | next-token logits for the last position |
 | `generate` | `<model.safetensors> <config.json> <ids.json> <tokens.json>` | generated token IDs |
 
-- `config.json` needs `n_embd`, `n_head`, and `n_layer` (GPT-2 small: 768, 12,
-  12); optional `n_positions` and `vocab_size` are checked against `wpe`/`wte`
-  when present.
-- Tensor names follow the Hugging Face GPT-2 layout: `wte.weight`, `wpe.weight`,
-  `h.{i}.ln_1.*`, `h.{i}.attn.c_attn.*`, `h.{i}.attn.c_proj.*`, `h.{i}.ln_2.*`,
-  `h.{i}.mlp.c_fc.*`, `h.{i}.mlp.c_proj.*`, `ln_f.*`.
+- `logits` and `generate` work with both model families; `embed`, `attn`, and
+  `block` are GPT-2-only layer-inspection commands and reject other configs.
+- `config.json` is auto-detected: GPT-2 needs `n_embd`, `n_head`, `n_layer`;
+  Llama/Qwen needs `hidden_size`, `num_attention_heads`, `num_hidden_layers`,
+  `intermediate_size` (plus the optional keys in the table above). Vocabulary
+  and position counts are cross-checked against the weights.
 - `tokens.json` controls decoding: `{"count": 4}` generates four tokens greedily,
   while `{"count": 4, "temperature": 0.8, "top_p": 0.9}` samples; sampled runs
   read `count` random numbers (one per line, in `[0, 1)`) from stdin.
 - `temperature` must be positive and `top_p` must be in `(0, 1]`; the prompt
-  plus generated tokens must fit in `wpe`'s positions. `-h`/`--help` prints
-  usage.
+  plus generated tokens must fit the model's position limit. `-h`/`--help`
+  prints usage.
+- Inputs and outputs are token IDs (there is no tokenizer bundled).
 
 ## Quick start
 
@@ -76,6 +101,17 @@ cargo run --release -- generate sample/model.safetensors sample/config.json samp
 # [1,1,1,4]
 ```
 
+`sample/llama/` is a tiny Qwen3-style model (RMSNorm, RoPE, GQA, SwiGLU, q/k
+biases, q/k norms, separate `lm_head`) using the same interface:
+
+```sh
+cargo run --release -- logits sample/llama/model.safetensors sample/llama/config.json sample/llama/ids.json
+# [3.0613587,1.8224746,-0.042746305,-2.8513837,0.61215746,-1.611825,-0.66464454,-1.791574,2.7510638,1.9294745,-0.18231425,-0.09020532]
+
+cargo run --release -- generate sample/llama/model.safetensors sample/llama/config.json sample/llama/ids.json sample/llama/tokens.json
+# [0,0,0,0]
+```
+
 ## Running on GPT-2
 
 Download the weights outside the repository (the file is ~548 MB) and run the
@@ -86,6 +122,24 @@ mkdir -p /tmp/gpt2 && cd /tmp/gpt2
 curl -L -o model.safetensors https://huggingface.co/openai-community/gpt2/resolve/main/model.safetensors
 ```
 
+Llama and Qwen-family checkpoints work the same way: download the model's
+`config.json` and `.safetensors` file from Hugging Face and pass them to
+`logits` or `generate`. Keep the checkpoint outside the repository.
+
+## Code layout
+
+```
+src/
+  main.rs       CLI parsing and command dispatch
+  config.rs     GPT-2 and Llama/Qwen config parsing, defaults, validation
+  tensors.rs    safetensors parsing, Tensor storage, row access, inspect
+  math.rs       dot, softmax, silu, linear [in, out], linear_transposed [out, in]
+  sampling.rs   tokens.json options, greedy/top-p sampling, stdin randoms
+  model.rs      Model trait, config to model dispatch, shared generate loop
+  gpt2.rs       GPT-2 forward pass (LayerNorm, Conv1D attention, GELU MLP)
+  llama.rs      Llama/Qwen forward pass (RMSNorm, RoPE, GQA, SwiGLU, lm_head)
+```
+
 ## Implementation notes
 
 - Causal masking is implicit: each token appends its key/value to the layer's
@@ -93,6 +147,9 @@ curl -L -o model.safetensors https://huggingface.co/openai-community/gpt2/resolv
 - GPT-2 stores projection weights transposed relative to `nn.Linear`
   (`[in, out]` Conv1D layout); the engine multiplies `x @ W + b` directly
   against the stored layout.
+- Llama/Qwen projections follow `nn.Linear` `[out, in]`; `linear_transposed`
+  computes each output as a vectorized dot product against a weight row. RoPE
+  rotates half-split pairs with `inv_freq[i] = rope_theta^(-2i/head_dim)`.
 - The prompt runs through the blocks once, then each generated token runs a
   single row through every block against the populated KV cache.
 - Sampling scales logits by temperature, sorts them, keeps the smallest prefix
@@ -108,20 +165,27 @@ curl -L -o model.safetensors https://huggingface.co/openai-community/gpt2/resolv
 
 ## Tests
 
-`cargo test` runs 55 unit tests over safetensors parsing (dtypes, alignment,
-shape and bounds handling), `linear`, `dot`, `softmax`, layer norm, GELU, MLP,
-logits, greedy and sampled decoding, attention cache equivalence, and config
-validation, plus 6 CLI integration tests in `tests/cli.rs` that run the binary
-against `sample/` and check logits, greedy generation, error exit paths, and
-`--help`.
+`cargo test` runs 83 unit tests across the modules — safetensors parsing
+(dtypes, alignment, shape and bounds handling), math kernels, sampling, config
+detection/validation for both families, GPT-2 and Llama/Qwen forward passes
+(including step-by-step vs full-sequence KV-cache equivalence), and the shared
+generation loop — plus 9 CLI integration tests in `tests/cli.rs` that run the
+binary against `sample/` and `sample/llama/`. The Llama/Qwen forward pass was
+also checked against an independent float64 NumPy implementation on synthetic
+GQA/tied-embedding/F32 and Qwen3-style/BF16 models (max abs diff ~2e-7).
 
 ## Scope and limits
 
-- GPT-2 architecture only, with Hugging Face tensor names and `gelu_new`
-  (tanh-approximate GELU); no dropout, no bias-free or RMSNorm variants.
+- Supports GPT-2 and dense Llama/Qwen-family decoders that follow the Hugging
+  Face layout above. Mixture-of-experts checkpoints are rejected explicitly;
+  attention variants beyond standard RoPE + GQA (sliding windows, MLA, etc.) are
+  not implemented.
+- Token IDs in, token IDs out: there is no tokenizer, so prompts and outputs are
+  JSON arrays of integer token IDs.
 - `F32`, `I32`, `F16`, and `BF16` safetensors dtypes; no quantized weights.
-- The whole weights file is loaded into memory, and every generated token scores
-  the entire vocabulary.
+- The whole weights file is loaded into memory (F16/BF16 tensors are decoded to
+  `f32` on load), and every generated token scores the entire vocabulary —
+  model size is bounded by available RAM.
 - No batching and no serving layer; the CLI exposes the forward pass as small
   inspectable commands (`inspect`, `embed`, `attn`, `block`, `logits`,
   `generate`).

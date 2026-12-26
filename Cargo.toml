@@ -4,7 +4,7 @@ version = "0.1.0"
 authors = ["Vissarion Zounarakis"]
 edition = "2024"
 rust-version = "1.96"
-description = "GPT-2 inference engine written from scratch in Rust, with no ML libraries"
+description = "GPT-2 and Llama/Qwen inference engine written from scratch in Rust, with no ML libraries"
 license = "Apache-2.0"
 publish = false
 
