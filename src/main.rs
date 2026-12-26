@@ -141,10 +141,9 @@ struct Tokens {
     top_p: f32,
 }
 
-fn read_tokens(path: &str) -> Result<Tokens> {
-    let text = fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
+fn parse_tokens(text: &str) -> Result<Tokens> {
     let tokens: serde_json::Value =
-        serde_json::from_str(&text).context("tokens.json is not valid JSON")?;
+        serde_json::from_str(text).context("tokens.json is not valid JSON")?;
     let count = tokens
         .get("count")
         .and_then(serde_json::Value::as_u64)
@@ -168,11 +167,24 @@ fn read_tokens(path: &str) -> Result<Tokens> {
         })
         .transpose()?
         .map_or(1.0, |value| value as f32);
+    if let Some(temperature) = temperature
+        && (!temperature.is_finite() || temperature <= 0.0)
+    {
+        bail!("tokens.json: temperature must be a positive number, got {temperature}");
+    }
+    if !top_p.is_finite() || top_p <= 0.0 || top_p > 1.0 {
+        bail!("tokens.json: top_p must be in (0, 1], got {top_p}");
+    }
     Ok(Tokens {
         count,
         temperature,
         top_p,
     })
+}
+
+fn read_tokens(path: &str) -> Result<Tokens> {
+    let text = fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
+    parse_tokens(&text)
 }
 
 fn read_randoms(count: usize) -> Result<Vec<f32>> {
@@ -194,8 +206,18 @@ fn read_randoms(count: usize) -> Result<Vec<f32>> {
 }
 
 fn embed_row(id: usize, position: usize, wte: &Tensor, wpe: &Tensor) -> Result<Vec<f32>> {
-    let token_row = row(wte, id)?;
-    let position_row = row(wpe, position)?;
+    let token_row = row(wte, id).with_context(|| {
+        format!(
+            "token id {id} is out of range for wte with shape {:?}",
+            wte.shape
+        )
+    })?;
+    let position_row = row(wpe, position).with_context(|| {
+        format!(
+            "position {position} is out of range for wpe with shape {:?}",
+            wpe.shape
+        )
+    })?;
     Ok(token_row
         .iter()
         .zip(position_row)
@@ -621,6 +643,15 @@ fn generate(model: &str, config_path: &str, ids_path: &str, tokens_path: &str) -
     let lnf_bias = tensor(&tensors, "ln_f.bias")?;
     let mut ids = read_ids(ids_path)?;
     let tokens = read_tokens(tokens_path)?;
+    let needed_positions = ids.len().saturating_add(tokens.count.saturating_sub(1));
+    let max_positions = row_count(wpe)?;
+    if needed_positions > max_positions {
+        bail!(
+            "generation needs {needed_positions} positions ({} prompt tokens, {} generated) but wpe has {max_positions} rows",
+            ids.len(),
+            tokens.count
+        );
+    }
     let randoms = match tokens.temperature {
         Some(_) => read_randoms(tokens.count)?,
         None => vec![0.0; tokens.count],
@@ -661,6 +692,10 @@ const USAGE: &str = "usage: inspect <model.safetensors> | embed <model.safetenso
 fn main() {
     let args: Vec<String> = env::args().collect();
     let result = match args.get(1).map(String::as_str) {
+        Some("-h" | "--help") => {
+            println!("{USAGE}");
+            return;
+        }
         Some("inspect") => args.get(2).context(USAGE).and_then(|path| inspect(path)),
         Some("embed") => match (args.get(2), args.get(3)) {
             (Some(model), Some(ids)) => embed(model, ids),
