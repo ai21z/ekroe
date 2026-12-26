@@ -3,7 +3,8 @@
 [![CI](https://github.com/ai21z/gpt2-inference-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/ai21z/gpt2-inference-engine/actions/workflows/ci.yml)
 
 A GPT-2 inference engine written from scratch in Rust, with no ML libraries —
-the only dependencies are `serde_json` for JSON I/O and `anyhow` for errors.
+dependencies are limited to `serde`/`serde_json` for JSON, `anyhow` for errors,
+and `bytemuck` for zero-copy `f32` views.
 
 It loads real `safetensors` weights and runs the GPT-2 forward pass by hand:
 token + position embeddings, layer norm, causal multi-head self-attention with
@@ -13,7 +14,9 @@ the vocabulary. Decoding is greedy argmax or temperature + top-p sampling.
 ## What the engine does
 
 - **safetensors loader**: parses the header, slices tensor byte ranges, decodes
-  `F32`/`I32`, and reports errors that name the offending tensor.
+  `F32`/`I32`/`F16`/`BF16`, validates data length against each tensor's shape,
+  views aligned `F32` tensors zero-copy, and reports errors that name the
+  offending tensor.
 - **Embeddings**: `wte[id] + wpe[position]` for every input token.
 - **Layer norm**: mean/variance normalization with learned weight and bias
   (`eps = 1e-5`).
@@ -40,13 +43,17 @@ the vocabulary. Decoding is greedy argmax or temperature + top-p sampling.
 | `generate` | `<model.safetensors> <config.json> <ids.json> <tokens.json>` | generated token IDs |
 
 - `config.json` needs `n_embd`, `n_head`, and `n_layer` (GPT-2 small: 768, 12,
-  12).
+  12); optional `n_positions` and `vocab_size` are checked against `wpe`/`wte`
+  when present.
 - Tensor names follow the Hugging Face GPT-2 layout: `wte.weight`, `wpe.weight`,
   `h.{i}.ln_1.*`, `h.{i}.attn.c_attn.*`, `h.{i}.attn.c_proj.*`, `h.{i}.ln_2.*`,
   `h.{i}.mlp.c_fc.*`, `h.{i}.mlp.c_proj.*`, `ln_f.*`.
 - `tokens.json` controls decoding: `{"count": 4}` generates four tokens greedily,
   while `{"count": 4, "temperature": 0.8, "top_p": 0.9}` samples; sampled runs
   read `count` random numbers (one per line, in `[0, 1)`) from stdin.
+- `temperature` must be positive and `top_p` must be in `(0, 1]`; the prompt
+  plus generated tokens must fit in `wpe`'s positions. `-h`/`--help` prints
+  usage.
 
 ## Quick start
 
@@ -91,22 +98,28 @@ curl -L -o model.safetensors https://huggingface.co/openai-community/gpt2/resolv
 - Sampling scales logits by temperature, sorts them, keeps the smallest prefix
   whose probability mass reaches `top_p`, renormalizes, and picks the first
   token whose cumulative probability exceeds the supplied random number.
-- All math is scalar single-threaded `f32`: correctness first, no SIMD,
-  batching, or threads.
+- The model file is read into one shared buffer; aligned `F32` tensors are
+  viewed in place, so peak memory stays close to the file size (a 498 MB
+  GPT-2-small-sized model peaks at ~480 MB instead of ~954 MB).
+- The dot product accumulates eight lanes so the compiler vectorizes it;
+  decoding stays single-threaded because the matvecs are memory-bandwidth
+  bound (threading the vocabulary projection measured no gain).
+- Release builds use LTO, one codegen unit, and `panic = "abort"`.
 
 ## Tests
 
-`cargo test` runs 34 unit tests over safetensors shape and bounds handling,
-`linear`, `dot`, `softmax`, layer norm, GELU, MLP, logits, greedy and sampled
-decoding, attention, and equivalence between cached step-by-step attention and a
-full-sequence pass.
+`cargo test` runs 55 unit tests over safetensors parsing (dtypes, alignment,
+shape and bounds handling), `linear`, `dot`, `softmax`, layer norm, GELU, MLP,
+logits, greedy and sampled decoding, attention cache equivalence, and config
+validation, plus 6 CLI integration tests in `tests/cli.rs` that run the binary
+against `sample/` and check logits, greedy generation, error exit paths, and
+`--help`.
 
 ## Scope and limits
 
 - GPT-2 architecture only, with Hugging Face tensor names and `gelu_new`
   (tanh-approximate GELU); no dropout, no bias-free or RMSNorm variants.
-- `F32` and `I32` safetensors dtypes only; no `F16`, `BF16`, or quantized
-  weights.
+- `F32`, `I32`, `F16`, and `BF16` safetensors dtypes; no quantized weights.
 - The whole weights file is loaded into memory, and every generated token scores
   the entire vocabulary.
 - No batching and no serving layer; the CLI exposes the forward pass as small
