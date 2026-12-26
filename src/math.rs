@@ -3,9 +3,7 @@ use anyhow::{Context, Result, bail};
 use crate::tensors::Tensor;
 
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
-    let len = a.len().min(b.len());
-    let a = &a[..len];
-    let b = &b[..len];
+    assert_eq!(a.len(), b.len(), "dot inputs must have the same length");
     let (a_chunks, a_tail) = a.as_chunks::<8>();
     let (b_chunks, b_tail) = b.as_chunks::<8>();
     let mut sums = [0.0f32; 8];

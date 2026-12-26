@@ -3,18 +3,16 @@ use std::io::{self, BufRead};
 
 use anyhow::{Context, Result, bail};
 
-use crate::math::softmax;
-
 #[derive(Debug, serde::Deserialize)]
 pub struct Tokens {
     pub count: usize,
     #[serde(default)]
-    pub temperature: Option<f32>,
+    pub temperature: Option<f64>,
     #[serde(default = "full_top_p")]
-    pub top_p: f32,
+    pub top_p: f64,
 }
 
-fn full_top_p() -> f32 {
+fn full_top_p() -> f64 {
     1.0
 }
 
@@ -36,25 +34,47 @@ pub fn read_tokens(path: &str) -> Result<Tokens> {
     parse_tokens(&text)
 }
 
-pub fn read_randoms(count: usize) -> Result<Vec<f32>> {
+pub fn parse_random(index: usize, line: &str) -> Result<f64> {
+    let trimmed = line.trim();
+    let value: f64 = trimmed
+        .parse()
+        .with_context(|| format!("stdin: invalid random number {trimmed:?}"))?;
+    if !value.is_finite() || !(0.0..1.0).contains(&value) {
+        bail!(
+            "stdin: random number {} must be in [0, 1), got {value}",
+            index + 1
+        );
+    }
+    Ok(value)
+}
+
+pub fn read_randoms(count: usize) -> Result<Vec<f64>> {
     let stdin = io::stdin();
     let mut lines = stdin.lock().lines();
-    let mut randoms = Vec::with_capacity(count);
+    let mut randoms = Vec::new();
     for index in 0..count {
         let line = lines
             .next()
             .with_context(|| format!("stdin: missing random number {}", index + 1))?
             .context("reading stdin")?;
-        let trimmed = line.trim();
-        let value: f32 = trimmed
-            .parse()
-            .with_context(|| format!("stdin: invalid random number {trimmed:?}"))?;
-        randoms.push(value);
+        randoms.push(parse_random(index, &line)?);
     }
     Ok(randoms)
 }
 
+pub fn ensure_finite_logits(scores: &[f32]) -> Result<()> {
+    if let Some((index, value)) = scores
+        .iter()
+        .enumerate()
+        .find(|(_, value)| !value.is_finite())
+    {
+        bail!("model produced a non-finite logit ({value}) at index {index}");
+    }
+    Ok(())
+}
+
 pub fn argmax(scores: &[f32]) -> Result<usize> {
+    ensure_finite_logits(scores)?;
     let mut best: Option<(usize, f32)> = None;
     for (id, &score) in scores.iter().enumerate() {
         if best.is_none_or(|(_, top)| score > top) {
@@ -65,30 +85,52 @@ pub fn argmax(scores: &[f32]) -> Result<usize> {
         .context("vocabulary must not be empty")
 }
 
-pub fn sample_token(scores: &[f32], temperature: f32, top_p: f32, r: f32) -> Result<usize> {
-    let scaled: Vec<f32> = scores.iter().map(|&score| score / temperature).collect();
-    let probs = softmax(&scaled);
-    let mut order: Vec<usize> = (0..probs.len()).collect();
-    order.sort_by(|&a, &b| probs[b].total_cmp(&probs[a]).then(a.cmp(&b)));
-    let mut kept = Vec::new();
-    let mut mass = 0.0;
-    for &id in &order {
-        kept.push(id);
-        mass += probs[id];
-        if mass >= top_p {
-            break;
-        }
+pub fn sample_token(scores: &[f32], temperature: f64, top_p: f64, r: f64) -> Result<usize> {
+    if !temperature.is_finite() || temperature <= 0.0 {
+        bail!("temperature must be a positive number, got {temperature}");
     }
-    let kept_mass: f32 = kept.iter().map(|&id| probs[id]).sum();
-    let last = *kept.last().context("vocabulary must not be empty")?;
-    let mut total = 0.0;
+    if !top_p.is_finite() || top_p <= 0.0 || top_p > 1.0 {
+        bail!("top_p must be in (0, 1], got {top_p}");
+    }
+    if !r.is_finite() || !(0.0..1.0).contains(&r) {
+        bail!("random number must be in [0, 1), got {r}");
+    }
+    ensure_finite_logits(scores)?;
+    if scores.is_empty() {
+        bail!("vocabulary must not be empty");
+    }
+    let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+    let weights: Vec<f64> = scores
+        .iter()
+        .map(|&score| ((score as f64 - max) / temperature).exp())
+        .collect();
+    let total: f64 = weights.iter().sum();
+    let mut order: Vec<usize> = (0..weights.len()).collect();
+    order.sort_by(|&a, &b| weights[b].total_cmp(&weights[a]).then(a.cmp(&b)));
+    let kept: Vec<usize> = if top_p >= 1.0 {
+        order
+    } else {
+        let mut kept = Vec::new();
+        let mut mass = 0.0f64;
+        for &id in &order {
+            kept.push(id);
+            mass += weights[id];
+            if mass >= top_p * total {
+                break;
+            }
+        }
+        kept
+    };
+    let kept_mass: f64 = kept.iter().map(|&id| weights[id]).sum();
+    let target = r * kept_mass;
+    let mut cumulative = 0.0f64;
     for &id in &kept {
-        total += probs[id] / kept_mass;
-        if total > r {
+        cumulative += weights[id];
+        if cumulative > target {
             return Ok(id);
         }
     }
-    Ok(last)
+    kept.last().copied().context("vocabulary must not be empty")
 }
 
 #[cfg(test)]
@@ -196,5 +238,66 @@ mod tests {
         let error = parse_tokens(r#"{"temperature": 0.8}"#).unwrap_err();
         let error = format!("{error:#}");
         assert!(error.contains("missing field `count`"), "{error}");
+    }
+
+    #[test]
+    fn parse_random_accepts_unit_interval_values() {
+        assert_eq!(parse_random(0, "0").unwrap(), 0.0);
+        assert_eq!(parse_random(1, " 0.5 ").unwrap(), 0.5);
+        assert!((parse_random(2, "0.999999").unwrap() - 0.999999).abs() < 1e-12);
+    }
+
+    #[test]
+    fn parse_random_rejects_out_of_range_and_non_finite_values() {
+        for line in ["-1", "1", "1.5", "NaN", "inf", "-inf", "nope"] {
+            let error = parse_random(3, line).unwrap_err().to_string();
+            assert!(
+                error.contains("random number 4") || error.contains("invalid random number"),
+                "{line}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn argmax_rejects_non_finite_logits() {
+        let error = argmax(&[1.0, f32::NAN, 0.0]).unwrap_err().to_string();
+        assert!(
+            error.contains("non-finite logit") && error.contains("index 1"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn sample_token_rejects_non_finite_logits_and_bad_randoms() {
+        let logits = [1.0, f32::INFINITY, 0.0];
+        let error = sample_token(&logits, 1.0, 1.0, 0.5)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("non-finite logit"), "{error}");
+        let error = sample_token(&[0.0, 0.0], 1.0, 1.0, 1.0)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("random number must be in [0, 1)"), "{error}");
+        let error = sample_token(&[0.0, 0.0], 1.0, 1.0, f64::NAN)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("random number must be in [0, 1)"), "{error}");
+    }
+
+    #[test]
+    fn sample_token_handles_tiny_temperature_without_overflow() {
+        let scores = [0.0f32, 1.0, 0.5];
+        assert_eq!(sample_token(&scores, 1e-40, 1.0, 0.0).unwrap(), 1);
+        assert_eq!(sample_token(&scores, 1e-40, 1.0, 0.99).unwrap(), 1);
+    }
+
+    #[test]
+    fn sample_token_accumulates_large_uniform_vocabularies_in_f64() {
+        let scores = vec![0.0f32; 50_257];
+        assert_eq!(sample_token(&scores, 1.0, 1.0, 0.5).unwrap(), 25_128);
+        assert_eq!(sample_token(&scores, 1.0, 1.0, 0.99999).unwrap(), 50_256);
+        let scores = vec![0.0f32; 151_936];
+        assert_eq!(sample_token(&scores, 1.0, 1.0, 0.5).unwrap(), 75_968);
+        assert_eq!(sample_token(&scores, 1.0, 1.0, 0.99999).unwrap(), 151_934);
     }
 }

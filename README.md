@@ -23,7 +23,7 @@ cache for incremental generation.
 
 | | GPT-2 | Llama / Qwen (dense) |
 | --- | --- | --- |
-| Config keys | `n_embd`, `n_head`, `n_layer`, optional `n_positions`, `vocab_size` | `hidden_size`, `num_attention_heads`, `num_key_value_heads`, `num_hidden_layers`, `intermediate_size`, optional `head_dim`, `rms_norm_eps`, `rope_theta`, `max_position_embeddings`, `vocab_size` |
+| Config keys | `n_embd`, `n_head`, `n_layer`, optional `n_positions`, `vocab_size` | `hidden_size`, `num_attention_heads`, `num_key_value_heads`, `num_hidden_layers`, `intermediate_size`, optional `head_dim`, `rms_norm_eps`, `rope_theta`, `rope_parameters`, `tie_word_embeddings`, `max_position_embeddings`, `vocab_size` |
 | Normalization | LayerNorm (`eps = 1e-5`) | RMSNorm (`rms_norm_eps`) |
 | Positions | learned `wpe` | RoPE, half-split pairs, `rope_theta` |
 | Attention | multi-head, fused QKV (`c_attn`) | grouped-query (`num_key_value_heads`), separate q/k/v/o projections, optional biases |
@@ -75,9 +75,10 @@ explicit error.
 - `tokens.json` controls decoding: `{"count": 4}` generates four tokens greedily,
   while `{"count": 4, "temperature": 0.8, "top_p": 0.9}` samples; sampled runs
   read `count` random numbers (one per line, in `[0, 1)`) from stdin.
-- `temperature` must be positive and `top_p` must be in `(0, 1]`; the prompt
-  plus generated tokens must fit the model's position limit. `-h`/`--help`
-  prints usage.
+- `temperature` must be positive, `top_p` must be in `(0, 1]`, and sampled
+  random numbers must be finite values in `[0, 1)`. For a positive `count`, the
+  prompt length plus `count - 1` must fit the model's position limit (the last
+  generated token needs no forward pass). `-h`/`--help` prints usage.
 - Inputs and outputs are token IDs (there is no tokenizer bundled).
 
 ## Quick start
@@ -101,15 +102,16 @@ cargo run --release -- generate sample/model.safetensors sample/config.json samp
 # [1,1,1,4]
 ```
 
-`sample/llama/` is a tiny Qwen3-style model (RMSNorm, RoPE, GQA, SwiGLU, q/k
-biases, q/k norms, separate `lm_head`) using the same interface:
+`sample/llama/` is a tiny two-layer Qwen3-style model (RMSNorm, half-split RoPE
+with `head_dim` 4, grouped-query attention, SwiGLU, q/k/v biases, q/k norms,
+separate `lm_head`) using the same interface:
 
 ```sh
 cargo run --release -- logits sample/llama/model.safetensors sample/llama/config.json sample/llama/ids.json
-# [3.0613587,1.8224746,-0.042746305,-2.8513837,0.61215746,-1.611825,-0.66464454,-1.791574,2.7510638,1.9294745,-0.18231425,-0.09020532]
+# [-2.0202758,-1.5982224,-0.7426725,0.17214574,-0.7481325,-1.9994395,-1.3963823,-1.674614,0.7831962,-0.7491616,-0.9712773,-0.6938702]
 
 cargo run --release -- generate sample/llama/model.safetensors sample/llama/config.json sample/llama/ids.json sample/llama/tokens.json
-# [0,0,0,0]
+# [8,2,3,2]
 ```
 
 ## Running on GPT-2
@@ -150,14 +152,28 @@ src/
 - Llama/Qwen projections follow `nn.Linear` `[out, in]`; `linear_transposed`
   computes each output as a vectorized dot product against a weight row. RoPE
   rotates half-split pairs with `inv_freq[i] = rope_theta^(-2i/head_dim)`.
+- The Llama/Qwen output head follows tensor presence (`lm_head.weight`, or tied
+  `model.embed_tokens.weight` when absent). Explicit `tie_word_embeddings: false`
+  requires `lm_head.weight`; explicit `true` uses the embeddings. Only default
+  RoPE is implemented: `rope_parameters.rope_theta` is honored and non-default
+  RoPE scaling variants are rejected.
+- `Model::logits` starts a new sequence (resetting caches); `Model::step` may
+  only follow it and derives the position from internal cache state.
 - The prompt runs through the blocks once, then each generated token runs a
   single row through every block against the populated KV cache.
-- Sampling scales logits by temperature, sorts them, keeps the smallest prefix
-  whose probability mass reaches `top_p`, renormalizes, and picks the first
-  token whose cumulative probability exceeds the supplied random number.
+- Sampling subtracts the maximum logit, scales by temperature in `f64`, sorts
+  unnormalized weights, keeps the smallest prefix whose share of the total mass
+  reaches `top_p`, and picks the first token whose cumulative weight exceeds
+  `r * kept_mass`. Accumulating in `f64` keeps uniform large-vocabulary
+  sampling accurate.
 - The model file is read into one shared buffer; aligned `F32` tensors are
-  viewed in place, so peak memory stays close to the file size (a 498 MB
-  GPT-2-small-sized model peaks at ~480 MB instead of ~954 MB).
+  viewed in place, so peak memory stays close to the file size (a 498 MB /
+  475 MiB GPT-2-small-sized model peaks at ~480 MiB instead of ~954 MB).
+  `F16`/`BF16` checkpoints are expanded to `f32` on load and can transiently
+  use roughly three times their payload size.
+- safetensors headers are validated before any tensor is decoded: duplicate
+  names, overlapping ranges, gaps, trailing bytes, and shape/length mismatches
+  are rejected.
 - The dot product accumulates eight lanes so the compiler vectorizes it;
   decoding stays single-threaded because the matvecs are memory-bandwidth
   bound (threading the vocabulary projection measured no gain).
@@ -165,21 +181,22 @@ src/
 
 ## Tests
 
-`cargo test` runs 83 unit tests across the modules — safetensors parsing
-(dtypes, alignment, shape and bounds handling), math kernels, sampling, config
+`cargo test` runs 121 unit tests across the modules — safetensors parsing
+(dtypes, alignment, duplicate keys, range coverage, shape and bounds handling),
+math kernels, sampling (including large uniform vocabularies), config
 detection/validation for both families, GPT-2 and Llama/Qwen forward passes
-(including step-by-step vs full-sequence KV-cache equivalence), and the shared
-generation loop — plus 9 CLI integration tests in `tests/cli.rs` that run the
-binary against `sample/` and `sample/llama/`. The Llama/Qwen forward pass was
-also checked against an independent float64 NumPy implementation on synthetic
-GQA/tied-embedding/F32 and Qwen3-style/BF16 models (max abs diff ~2e-7).
+(including step-by-step vs full-sequence KV-cache equivalence and state
+contracts), and the shared generation loop — plus 15 CLI integration tests in
+`tests/cli.rs` that run the binary against `sample/` and `sample/llama/`. The
+Llama/Qwen forward pass and the `sample/llama/` logits were checked against an
+independent float64 NumPy implementation (max abs diff ~2e-7).
 
 ## Scope and limits
 
 - Supports GPT-2 and dense Llama/Qwen-family decoders that follow the Hugging
-  Face layout above. Mixture-of-experts checkpoints are rejected explicitly;
-  attention variants beyond standard RoPE + GQA (sliding windows, MLA, etc.) are
-  not implemented.
+  Face layout above. Mixture-of-experts checkpoints, unsupported `model_type`
+  values, non-default RoPE variants/scaling, and contradictory
+  `tie_word_embeddings` settings are rejected with explicit errors.
 - Token IDs in, token IDs out: there is no tokenizer, so prompts and outputs are
   JSON arrays of integer token IDs.
 - `F32`, `I32`, `F16`, and `BF16` safetensors dtypes; no quantized weights.

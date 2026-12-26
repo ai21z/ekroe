@@ -1,9 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
+use serde::Deserialize;
+use serde::de::{self, MapAccess, Visitor};
 
 pub enum Storage {
     Owned(Vec<f32>),
@@ -55,6 +57,52 @@ pub fn load_tensors(path: &str) -> Result<HashMap<String, Tensor>> {
     parse_tensors(file).with_context(|| format!("parsing {path}"))
 }
 
+struct HeaderEntries(Vec<(String, serde_json::Value)>);
+
+impl<'de> serde::Deserialize<'de> for HeaderEntries {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct HeaderVisitor;
+
+        impl<'de> Visitor<'de> for HeaderVisitor {
+            type Value = HeaderEntries;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("a safetensors header object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<HeaderEntries, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut entries = Vec::new();
+                let mut seen = HashSet::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen.insert(key.clone()) {
+                        return Err(de::Error::custom(format!("duplicate tensor name {key:?}")));
+                    }
+                    let value: serde_json::Value = map.next_value()?;
+                    entries.push((key, value));
+                }
+                Ok(HeaderEntries(entries))
+            }
+        }
+
+        deserializer.deserialize_map(HeaderVisitor)
+    }
+}
+
+struct TensorDescriptor {
+    name: String,
+    dtype: String,
+    shape: Vec<u64>,
+    start: usize,
+    end: usize,
+    elements: usize,
+}
+
 pub fn parse_tensors(file: Arc<Vec<u8>>) -> Result<HashMap<String, Tensor>> {
     let (len_bytes, rest) = file
         .split_first_chunk::<8>()
@@ -64,12 +112,16 @@ pub fn parse_tensors(file: Arc<Vec<u8>>) -> Result<HashMap<String, Tensor>> {
     let (header_bytes, data) = rest
         .split_at_checked(header_len)
         .context("file shorter than the declared header")?;
-    let header: serde_json::Map<String, serde_json::Value> =
-        serde_json::from_slice(header_bytes).context("header is not valid JSON")?;
+    let mut deserializer = serde_json::Deserializer::from_slice(header_bytes);
+    let HeaderEntries(entries) = HeaderEntries::deserialize(&mut deserializer)
+        .map_err(|error| anyhow!("header is not valid JSON: {error}"))?;
+    deserializer
+        .end()
+        .map_err(|error| anyhow!("header is not valid JSON: {error}"))?;
     let data_start = file.len() - data.len();
 
-    let mut tensors = HashMap::new();
-    for (name, info) in &header {
+    let mut descriptors = Vec::new();
+    for (name, info) in &entries {
         if name == "__metadata__" {
             continue;
         }
@@ -81,101 +133,151 @@ pub fn parse_tensors(file: Arc<Vec<u8>>) -> Result<HashMap<String, Tensor>> {
             .as_array()
             .with_context(|| format!("tensor {name}: invalid shape"))?
             .iter()
-            .map(|dim| dim.as_u64().context("shape dimension is not an integer"))
+            .map(|dim| {
+                dim.as_u64()
+                    .with_context(|| format!("tensor {name}: shape dimension is not an integer"))
+            })
             .collect::<Result<Vec<u64>>>()?;
         let offsets = info["data_offsets"]
             .as_array()
             .with_context(|| format!("tensor {name}: invalid data_offsets"))?;
         let [start, end] = match offsets.as_slice() {
             [start, end] => [
-                usize::try_from(start.as_u64().context("invalid start offset")?)
-                    .context("start offset does not fit in usize")?,
-                usize::try_from(end.as_u64().context("invalid end offset")?)
-                    .context("end offset does not fit in usize")?,
+                usize::try_from(
+                    start
+                        .as_u64()
+                        .with_context(|| format!("tensor {name}: invalid start offset"))?,
+                )
+                .with_context(|| format!("tensor {name}: start offset does not fit in usize"))?,
+                usize::try_from(
+                    end.as_u64()
+                        .with_context(|| format!("tensor {name}: invalid end offset"))?,
+                )
+                .with_context(|| format!("tensor {name}: end offset does not fit in usize"))?,
             ],
             _ => bail!("tensor {name}: data_offsets must have two values"),
         };
         let bytes = data
             .get(start..end)
             .with_context(|| format!("tensor {name}: data range out of bounds"))?;
-        let (storage, elements) = match dtype.as_str() {
-            "F32" => {
-                let (chunks, remainder) = bytes.as_chunks::<4>();
-                if !remainder.is_empty() {
-                    bail!("tensor {name}: data length is not a multiple of 4 bytes");
-                }
-                let storage = if bytemuck::try_cast_slice::<u8, f32>(bytes).is_ok() {
-                    Storage::Shared {
-                        bytes: Arc::clone(&file),
-                        offset: data_start + start,
-                        len: chunks.len(),
-                    }
-                } else {
-                    Storage::Owned(
-                        chunks
-                            .iter()
-                            .map(|chunk| f32::from_bits(u32::from_le_bytes(*chunk)))
-                            .collect(),
-                    )
-                };
-                (storage, chunks.len())
-            }
-            "I32" => {
-                let (chunks, remainder) = bytes.as_chunks::<4>();
-                if !remainder.is_empty() {
-                    bail!("tensor {name}: data length is not a multiple of 4 bytes");
-                }
-                let values = chunks
-                    .iter()
-                    .map(|chunk| (u32::from_le_bytes(*chunk) as i32) as f32)
-                    .collect();
-                (Storage::Owned(values), chunks.len())
-            }
-            "F16" => {
-                let (chunks, remainder) = bytes.as_chunks::<2>();
-                if !remainder.is_empty() {
-                    bail!("tensor {name}: data length is not a multiple of 2 bytes");
-                }
-                let values = chunks
-                    .iter()
-                    .map(|chunk| f16_to_f32(u16::from_le_bytes(*chunk)))
-                    .collect();
-                (Storage::Owned(values), chunks.len())
-            }
-            "BF16" => {
-                let (chunks, remainder) = bytes.as_chunks::<2>();
-                if !remainder.is_empty() {
-                    bail!("tensor {name}: data length is not a multiple of 2 bytes");
-                }
-                let values = chunks
-                    .iter()
-                    .map(|chunk| f32::from_bits(u32::from(u16::from_le_bytes(*chunk)) << 16))
-                    .collect();
-                (Storage::Owned(values), chunks.len())
-            }
+        let element_size = match dtype.as_str() {
+            "F32" | "I32" => 4,
+            "F16" | "BF16" => 2,
             other => bail!("tensor {name}: unsupported dtype {other}"),
         };
+        if !bytes.len().is_multiple_of(element_size) {
+            bail!("tensor {name}: data length is not a multiple of {element_size} bytes");
+        }
+        let elements = bytes.len() / element_size;
         let expected = shape
             .iter()
             .try_fold(1u64, |count, &dim| count.checked_mul(dim))
             .with_context(|| format!("tensor {name}: shape {shape:?} is too large"))?;
-        let elements =
-            u64::try_from(elements).context("tensor element count does not fit in u64")?;
-        if elements != expected {
+        let element_count = u64::try_from(elements)
+            .with_context(|| format!("tensor {name}: element count does not fit in u64"))?;
+        if element_count != expected {
             bail!(
-                "tensor {name}: data holds {elements} values but shape {shape:?} needs {expected}"
+                "tensor {name}: data holds {element_count} values but shape {shape:?} needs {expected}"
             );
         }
+        descriptors.push(TensorDescriptor {
+            name: name.clone(),
+            dtype,
+            shape,
+            start,
+            end,
+            elements,
+        });
+    }
+    validate_coverage(&descriptors, data.len())?;
+
+    let mut tensors = HashMap::with_capacity(descriptors.len());
+    for descriptor in descriptors {
+        let bytes = &data[descriptor.start..descriptor.end];
+        let storage = match descriptor.dtype.as_str() {
+            "F32" => {
+                if cfg!(target_endian = "little")
+                    && bytemuck::try_cast_slice::<u8, f32>(bytes).is_ok()
+                {
+                    Storage::Shared {
+                        bytes: Arc::clone(&file),
+                        offset: data_start + descriptor.start,
+                        len: descriptor.elements,
+                    }
+                } else {
+                    Storage::Owned(
+                        bytes
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|chunk| f32::from_bits(u32::from_le_bytes(*chunk)))
+                            .collect(),
+                    )
+                }
+            }
+            "I32" => Storage::Owned(
+                bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|chunk| (u32::from_le_bytes(*chunk) as i32) as f32)
+                    .collect(),
+            ),
+            "F16" => Storage::Owned(
+                bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|chunk| f16_to_f32(u16::from_le_bytes(*chunk)))
+                    .collect(),
+            ),
+            "BF16" => Storage::Owned(
+                bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|chunk| f32::from_bits(u32::from(u16::from_le_bytes(*chunk)) << 16))
+                    .collect(),
+            ),
+            other => bail!("tensor {}: unsupported dtype {other}", descriptor.name),
+        };
         tensors.insert(
-            name.clone(),
+            descriptor.name,
             Tensor {
-                dtype,
-                shape,
+                dtype: descriptor.dtype,
+                shape: descriptor.shape,
                 storage,
             },
         );
     }
     Ok(tensors)
+}
+
+fn validate_coverage(descriptors: &[TensorDescriptor], data_len: usize) -> Result<()> {
+    let mut ranges: Vec<(usize, usize, &str)> = descriptors
+        .iter()
+        .map(|descriptor| (descriptor.start, descriptor.end, descriptor.name.as_str()))
+        .collect();
+    ranges.sort_by_key(|&(start, end, _)| (start, end));
+    let mut cursor = 0usize;
+    for (start, end, name) in ranges {
+        if start < cursor {
+            bail!("tensor {name}: data range {start}..{end} overlaps another tensor");
+        }
+        if start > cursor {
+            bail!(
+                "tensor {name}: data range starts at byte {start}, leaving a gap after byte {cursor}"
+            );
+        }
+        cursor = end.max(cursor);
+    }
+    if cursor != data_len {
+        bail!(
+            "safetensors file has {} unreferenced trailing bytes",
+            data_len - cursor
+        );
+    }
+    Ok(())
 }
 
 fn f16_to_f32(bits: u16) -> f32 {
@@ -237,7 +339,14 @@ pub fn row_count(tensor: &Tensor) -> Result<usize> {
 }
 
 pub fn row(tensor: &Tensor, index: usize) -> Result<&[f32]> {
+    let rows = row_count(tensor)?;
     let width = columns(tensor)?;
+    if index >= rows {
+        bail!(
+            "row {index} out of bounds for tensor with shape {:?}",
+            tensor.shape
+        );
+    }
     let start = index.checked_mul(width).context("row offset overflow")?;
     let end = start.checked_add(width).context("row end overflow")?;
     tensor
@@ -248,6 +357,25 @@ pub fn row(tensor: &Tensor, index: usize) -> Result<&[f32]> {
 
 pub fn tensor<'a>(tensors: &'a HashMap<String, Tensor>, name: &str) -> Result<&'a Tensor> {
     tensors.get(name).with_context(|| format!("missing {name}"))
+}
+
+pub fn expect_shape(
+    tensors: &HashMap<String, Tensor>,
+    name: &str,
+    expected: &[usize],
+) -> Result<()> {
+    let tensor = tensor(tensors, name)?;
+    let shape: Vec<u64> = expected
+        .iter()
+        .map(|&dim| u64::try_from(dim).context("expected dimension does not fit in u64"))
+        .collect::<Result<Vec<_>>>()?;
+    if tensor.shape != shape {
+        bail!(
+            "{name} has shape {:?} but expected {expected:?}",
+            tensor.shape
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -489,6 +617,95 @@ mod tests {
         assert_eq!(
             row(tensors.get("brain").unwrap(), 0).unwrap(),
             &[1.0, 2.0, -2.0]
+        );
+    }
+
+    #[test]
+    fn parse_tensors_rejects_overlapping_ranges() {
+        let header = serde_json::json!({
+            "a": {"dtype": "F16", "shape": [2], "data_offsets": [0, 4]},
+            "b": {"dtype": "F16", "shape": [2], "data_offsets": [0, 4]},
+        });
+        let error = parse_tensors(Arc::new(safetensors_bytes(header, &[0u8; 4])))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("overlaps another tensor"), "{error}");
+    }
+
+    #[test]
+    fn parse_tensors_rejects_gaps_between_ranges() {
+        let header = serde_json::json!({
+            "a": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]},
+            "b": {"dtype": "F32", "shape": [1], "data_offsets": [8, 12]},
+        });
+        let data = [0u8; 12];
+        let error = parse_tensors(Arc::new(safetensors_bytes(header, &data)))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("leaving a gap"), "{error}");
+    }
+
+    #[test]
+    fn parse_tensors_rejects_trailing_bytes() {
+        let header = serde_json::json!({
+            "a": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]},
+        });
+        let error = parse_tensors(Arc::new(safetensors_bytes(header, &[0u8; 8])))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unreferenced trailing bytes"), "{error}");
+    }
+
+    #[test]
+    fn parse_tensors_rejects_duplicate_tensor_names() {
+        let header = r#"{"a": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}, "a": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}}"#;
+        let header_bytes = header.as_bytes();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(header_bytes);
+        bytes.extend_from_slice(&[0u8; 4]);
+        let error = parse_tensors(Arc::new(bytes)).unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("duplicate tensor name \"a\""), "{error}");
+    }
+
+    #[test]
+    fn parse_tensors_allows_empty_tensors_but_rejects_rows_in_them() {
+        let header = serde_json::json!({
+            "empty": {"dtype": "F32", "shape": [0, 3], "data_offsets": [0, 0]},
+            "w": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]},
+        });
+        let mut data = Vec::new();
+        data.extend_from_slice(&1.0f32.to_le_bytes());
+        let tensors = parse_tensors(Arc::new(safetensors_bytes(header, &data))).unwrap();
+        let empty = tensors.get("empty").unwrap();
+        assert_eq!(row_count(empty).unwrap(), 0);
+        assert_eq!(columns(empty).unwrap(), 3);
+        let error = row(empty, 0).unwrap_err().to_string();
+        assert!(error.contains("out of bounds"), "{error}");
+    }
+
+    #[test]
+    fn parse_tensors_errors_name_the_tensor_on_bad_shape_and_offsets() {
+        let header = serde_json::json!({
+            "bad_shape": {"dtype": "F32", "shape": [-1], "data_offsets": [0, 4]},
+        });
+        let error = parse_tensors(Arc::new(safetensors_bytes(header, &[0u8; 4])))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("tensor bad_shape: shape dimension is not an integer"),
+            "{error}"
+        );
+        let header = serde_json::json!({
+            "bad_offset": {"dtype": "F32", "shape": [1], "data_offsets": [-1, 4]},
+        });
+        let error = parse_tensors(Arc::new(safetensors_bytes(header, &[0u8; 4])))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("tensor bad_offset: invalid start offset"),
+            "{error}"
         );
     }
 }

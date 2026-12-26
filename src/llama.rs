@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
 use crate::config::LlamaConfig;
 use crate::math::{dot, linear_transposed, silu, softmax};
 use crate::model::Model;
-use crate::tensors::{Tensor, columns, row, row_count, tensor};
+use crate::tensors::{Tensor, columns, expect_shape, row, row_count, tensor};
 
 #[derive(Debug)]
 struct LlamaLayerCache {
@@ -51,18 +51,6 @@ fn apply_rope(values: &mut [f32], position: usize, inv_freq: &[f32]) {
     }
 }
 
-fn expect_shape(tensors: &HashMap<String, Tensor>, name: &str, expected: &[usize]) -> Result<()> {
-    let tensor = tensor(tensors, name)?;
-    let shape: Vec<u64> = expected.iter().map(|&dim| dim as u64).collect();
-    if tensor.shape != shape {
-        bail!(
-            "{name} has shape {:?} but expected {expected:?}",
-            tensor.shape
-        );
-    }
-    Ok(())
-}
-
 fn layer_forward(
     rows: &[Vec<f32>],
     positions: &[usize],
@@ -98,6 +86,9 @@ fn layer_forward(
     let head_dim = config.head_dim;
     let n_heads = config.num_attention_heads;
     let n_kv = config.num_key_value_heads;
+    let q_dim = n_heads
+        .checked_mul(head_dim)
+        .context("num_attention_heads * head_dim overflows usize")?;
     let group = n_heads / n_kv;
     let scale = (head_dim as f32).sqrt();
     let mut outputs = Vec::with_capacity(rows.len());
@@ -135,7 +126,7 @@ fn layer_forward(
             cache.keys[kv_head].extend_from_slice(&k[start..start + head_dim]);
             cache.values[kv_head].extend_from_slice(&v[start..start + head_dim]);
         }
-        let mut mixed = vec![0.0f32; n_heads * head_dim];
+        let mut mixed = vec![0.0f32; q_dim];
         for head in 0..n_heads {
             let start = head * head_dim;
             let q_head = &q[start..start + head_dim];
@@ -184,6 +175,8 @@ pub struct LlamaModel {
     inv_freq: Vec<f32>,
     vocab_size: usize,
     max_positions: usize,
+    tied_output: bool,
+    next_position: Option<usize>,
 }
 
 impl LlamaModel {
@@ -204,6 +197,16 @@ impl LlamaModel {
                 "config vocab_size is {vocab_size} but model.embed_tokens.weight has {vocabulary} rows"
             );
         }
+        let tied_output = match config.tie_word_embeddings {
+            Some(true) => true,
+            Some(false) => {
+                if !tensors.contains_key("lm_head.weight") {
+                    bail!("config tie_word_embeddings is false but lm_head.weight is missing");
+                }
+                false
+            }
+            None => !tensors.contains_key("lm_head.weight"),
+        };
         if let Some(lm_head) = tensors.get("lm_head.weight")
             && (row_count(lm_head)? != vocabulary || columns(lm_head)? != config.hidden_size)
         {
@@ -212,8 +215,14 @@ impl LlamaModel {
                 config.hidden_size
             );
         }
-        let q_dim = config.num_attention_heads * config.head_dim;
-        let kv_dim = config.num_key_value_heads * config.head_dim;
+        let q_dim = config
+            .num_attention_heads
+            .checked_mul(config.head_dim)
+            .context("num_attention_heads * head_dim overflows usize")?;
+        let kv_dim = config
+            .num_key_value_heads
+            .checked_mul(config.head_dim)
+            .context("num_key_value_heads * head_dim overflows usize")?;
         for layer in 0..config.num_hidden_layers {
             let prefix = format!("model.layers.{layer}");
             let attn = format!("{prefix}.self_attn");
@@ -280,13 +289,18 @@ impl LlamaModel {
             )?;
         }
         expect_shape(&tensors, "model.norm.weight", &[config.hidden_size])?;
-        let inv_freq = (0..config.head_dim / 2)
-            .map(|i| {
-                1.0 / config
-                    .rope_theta
-                    .powf((2 * i) as f32 / config.head_dim as f32)
-            })
-            .collect();
+        let rope_dims = config.head_dim / 2;
+        let mut inv_freq = Vec::new();
+        inv_freq.try_reserve_exact(rope_dims).map_err(|error| {
+            anyhow!(
+                "cannot allocate {rope_dims} RoPE frequencies for head_dim {}: {error}",
+                config.head_dim
+            )
+        })?;
+        for i in 0..rope_dims {
+            let exponent = (2 * i) as f32 / config.head_dim as f32;
+            inv_freq.push(1.0 / config.rope_theta.powf(exponent));
+        }
         let max_positions = config.max_position_embeddings.unwrap_or(usize::MAX);
         Ok(Self {
             config,
@@ -295,6 +309,8 @@ impl LlamaModel {
             inv_freq,
             vocab_size: vocabulary,
             max_positions,
+            tied_output,
+            next_position: None,
         })
     }
 
@@ -322,9 +338,10 @@ impl LlamaModel {
             .context("ids.json must contain at least one token")?;
         let norm = tensor(&self.tensors, "model.norm.weight")?;
         let normalized = rms_norm(last, norm.values()?, self.config.rms_norm_eps)?;
-        let head = match self.tensors.get("lm_head.weight") {
-            Some(head) => head,
-            None => tensor(&self.tensors, "model.embed_tokens.weight")?,
+        let head = if self.tied_output {
+            tensor(&self.tensors, "model.embed_tokens.weight")?
+        } else {
+            tensor(&self.tensors, "lm_head.weight")?
         };
         let vocabulary = row_count(head)?;
         let mut logits = Vec::with_capacity(vocabulary);
@@ -334,8 +351,7 @@ impl LlamaModel {
         Ok(logits)
     }
 
-    fn forward_rows(&mut self, rows: &[Vec<f32>], positions: &[usize]) -> Result<Vec<f32>> {
-        let mut rows = rows.to_vec();
+    fn forward_rows(&mut self, mut rows: Vec<Vec<f32>>, positions: &[usize]) -> Result<Vec<f32>> {
         for (layer, cache) in self.caches.iter_mut().enumerate() {
             rows = layer_forward(
                 &rows,
@@ -364,18 +380,45 @@ impl Model for LlamaModel {
         if ids.is_empty() {
             bail!("ids.json must contain at least one token");
         }
+        self.next_position = None;
+        if ids.len() > self.max_positions {
+            bail!(
+                "prompt has {} tokens but the model supports at most {} positions",
+                ids.len(),
+                self.max_positions
+            );
+        }
         self.reset_caches();
         let mut rows = Vec::with_capacity(ids.len());
         for &id in ids {
             rows.push(self.embedding_row(id)?);
         }
         let positions: Vec<usize> = (0..ids.len()).collect();
-        self.forward_rows(&rows, &positions)
+        let logits = self.forward_rows(rows, &positions)?;
+        self.next_position = Some(ids.len());
+        Ok(logits)
     }
 
-    fn step(&mut self, token: usize, position: usize) -> Result<Vec<f32>> {
+    fn step(&mut self, token: usize) -> Result<Vec<f32>> {
+        let position = self
+            .next_position
+            .context("step requires a prior logits call")?;
+        if token >= self.vocab_size {
+            bail!(
+                "token id {token} is outside the vocabulary ({} tokens)",
+                self.vocab_size
+            );
+        }
+        if position >= self.max_positions {
+            bail!(
+                "position {position} exceeds the model's {} positions",
+                self.max_positions
+            );
+        }
         let rows = vec![self.embedding_row(token)?];
-        self.forward_rows(&rows, &[position])
+        let logits = self.forward_rows(rows, &[position])?;
+        self.next_position = Some(position + 1);
+        Ok(logits)
     }
 }
 
@@ -388,8 +431,15 @@ mod tests {
     use crate::tensors::test_tensor as tensor;
 
     fn fill(len: usize, seed: usize) -> Vec<f32> {
+        let mut state = (seed as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xDEAD_BEEF_CAFE_BABE;
         (0..len)
-            .map(|i| ((i * 37 + seed * 11) % 19) as f32 / 19.0 - 0.5)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let value = ((state >> 33) as u32) as f32 / u32::MAX as f32;
+                (value - 0.5) * 0.8
+            })
             .collect()
     }
 
@@ -400,92 +450,130 @@ mod tests {
 
     fn tiny_config() -> LlamaConfig {
         LlamaConfig {
-            hidden_size: 4,
-            num_attention_heads: 2,
-            num_key_value_heads: 1,
-            num_hidden_layers: 1,
-            intermediate_size: 8,
+            hidden_size: 8,
+            num_attention_heads: 4,
+            num_key_value_heads: 2,
+            num_hidden_layers: 2,
+            intermediate_size: 16,
             vocab_size: Some(6),
             max_position_embeddings: Some(8),
-            head_dim: 2,
+            head_dim: 4,
             rms_norm_eps: 1e-5,
             rope_theta: 10_000.0,
+            tie_word_embeddings: None,
         }
     }
 
     fn tiny_tensors(qwen_features: bool) -> HashMap<String, Tensor> {
-        let prefix = "model.layers.0";
-        let attn = format!("{prefix}.self_attn");
         let mut tensors = HashMap::new();
-        add(&mut tensors, "model.embed_tokens.weight", vec![6, 4], 1);
-        add(&mut tensors, "model.norm.weight", vec![4], 2);
-        add(
-            &mut tensors,
-            &format!("{prefix}.input_layernorm.weight"),
-            vec![4],
-            3,
-        );
-        add(
-            &mut tensors,
-            &format!("{prefix}.post_attention_layernorm.weight"),
-            vec![4],
-            4,
-        );
-        add(
-            &mut tensors,
-            &format!("{attn}.q_proj.weight"),
-            vec![4, 4],
-            5,
-        );
-        add(
-            &mut tensors,
-            &format!("{attn}.k_proj.weight"),
-            vec![2, 4],
-            6,
-        );
-        add(
-            &mut tensors,
-            &format!("{attn}.v_proj.weight"),
-            vec![2, 4],
-            7,
-        );
-        add(
-            &mut tensors,
-            &format!("{attn}.o_proj.weight"),
-            vec![4, 4],
-            8,
-        );
-        add(
-            &mut tensors,
-            &format!("{prefix}.mlp.gate_proj.weight"),
-            vec![8, 4],
-            9,
-        );
-        add(
-            &mut tensors,
-            &format!("{prefix}.mlp.up_proj.weight"),
-            vec![8, 4],
-            10,
-        );
-        add(
-            &mut tensors,
-            &format!("{prefix}.mlp.down_proj.weight"),
-            vec![4, 8],
-            11,
-        );
+        add(&mut tensors, "model.embed_tokens.weight", vec![6, 8], 1);
+        add(&mut tensors, "model.norm.weight", vec![8], 2);
+        for layer in 0..2 {
+            let prefix = format!("model.layers.{layer}");
+            let attn = format!("{prefix}.self_attn");
+            let seed = 20 + layer * 20;
+            add(
+                &mut tensors,
+                &format!("{prefix}.input_layernorm.weight"),
+                vec![8],
+                seed,
+            );
+            add(
+                &mut tensors,
+                &format!("{prefix}.post_attention_layernorm.weight"),
+                vec![8],
+                seed + 1,
+            );
+            add(
+                &mut tensors,
+                &format!("{attn}.q_proj.weight"),
+                vec![16, 8],
+                seed + 2,
+            );
+            add(
+                &mut tensors,
+                &format!("{attn}.k_proj.weight"),
+                vec![8, 8],
+                seed + 3,
+            );
+            add(
+                &mut tensors,
+                &format!("{attn}.v_proj.weight"),
+                vec![8, 8],
+                seed + 4,
+            );
+            add(
+                &mut tensors,
+                &format!("{attn}.o_proj.weight"),
+                vec![8, 16],
+                seed + 5,
+            );
+            add(
+                &mut tensors,
+                &format!("{prefix}.mlp.gate_proj.weight"),
+                vec![16, 8],
+                seed + 6,
+            );
+            add(
+                &mut tensors,
+                &format!("{prefix}.mlp.up_proj.weight"),
+                vec![16, 8],
+                seed + 7,
+            );
+            add(
+                &mut tensors,
+                &format!("{prefix}.mlp.down_proj.weight"),
+                vec![8, 16],
+                seed + 8,
+            );
+            if qwen_features {
+                add(
+                    &mut tensors,
+                    &format!("{attn}.q_proj.bias"),
+                    vec![16],
+                    seed + 9,
+                );
+                add(
+                    &mut tensors,
+                    &format!("{attn}.k_proj.bias"),
+                    vec![8],
+                    seed + 10,
+                );
+                add(
+                    &mut tensors,
+                    &format!("{attn}.v_proj.bias"),
+                    vec![8],
+                    seed + 11,
+                );
+                add(
+                    &mut tensors,
+                    &format!("{attn}.q_norm.weight"),
+                    vec![4],
+                    seed + 12,
+                );
+                add(
+                    &mut tensors,
+                    &format!("{attn}.k_norm.weight"),
+                    vec![4],
+                    seed + 13,
+                );
+            }
+        }
         if qwen_features {
-            add(&mut tensors, &format!("{attn}.q_proj.bias"), vec![4], 12);
-            add(&mut tensors, &format!("{attn}.k_proj.bias"), vec![2], 13);
-            add(&mut tensors, &format!("{attn}.v_proj.bias"), vec![2], 14);
-            add(&mut tensors, &format!("{attn}.q_norm.weight"), vec![2], 15);
-            add(&mut tensors, &format!("{attn}.k_norm.weight"), vec![2], 16);
-            add(&mut tensors, "lm_head.weight", vec![6, 4], 17);
+            add(&mut tensors, "lm_head.weight", vec![6, 8], 3);
         }
         tensors
     }
 
     fn tiny_llama(qwen_features: bool) -> LlamaModel {
         LlamaModel::new(tiny_config(), tiny_tensors(qwen_features)).unwrap()
+    }
+
+    fn assert_logits_close(left: &[f32], right: &[f32], tolerance: f32) {
+        assert_eq!(left.len(), right.len());
+        for (a, b) in left.iter().zip(right) {
+            assert!((a - b).abs() < tolerance, "{a} != {b}");
+        }
     }
 
     #[test]
@@ -521,6 +609,22 @@ mod tests {
     }
 
     #[test]
+    fn apply_rope_uses_half_split_pairs() {
+        let mut values = [1.0f32, 2.0, 3.0, 4.0];
+        let freqs = [1.0f32, 0.5];
+        apply_rope(&mut values, 1, &freqs);
+        let expected = [
+            1.0 * 1.0f32.cos() - 3.0 * 1.0f32.sin(),
+            2.0 * 0.5f32.cos() - 4.0 * 0.5f32.sin(),
+            3.0 * 1.0f32.cos() + 1.0 * 1.0f32.sin(),
+            4.0 * 0.5f32.cos() + 2.0 * 0.5f32.sin(),
+        ];
+        for (got, want) in values.iter().zip(expected) {
+            assert!((got - want).abs() < 1e-6, "{got} != {want}");
+        }
+    }
+
+    #[test]
     fn apply_rope_preserves_norm() {
         let mut values = [0.5f32, -0.25, 0.75, 0.1];
         let before: f32 = values.iter().map(|x| x * x).sum();
@@ -536,22 +640,63 @@ mod tests {
             let full = direct.logits(&[1, 2, 3]).unwrap();
             let mut stepped = tiny_llama(qwen_features);
             let _prompt = stepped.logits(&[1, 2]).unwrap();
-            let step_logits = stepped.step(3, 2).unwrap();
+            let step_logits = stepped.step(3).unwrap();
             assert_eq!(full.len(), 6);
-            for (a, b) in full.iter().zip(&step_logits) {
-                assert!(
-                    (a - b).abs() < 1e-5,
-                    "qwen_features={qwen_features}: {a} != {b}"
-                );
-            }
+            assert_logits_close(&full, &step_logits, 1e-4);
         }
+    }
+
+    #[test]
+    fn llama_model_multiple_steps_match_full_forward() {
+        for qwen_features in [false, true] {
+            let mut direct = tiny_llama(qwen_features);
+            let full = direct.logits(&[1, 2, 3, 4]).unwrap();
+            let mut stepped = tiny_llama(qwen_features);
+            let _prompt = stepped.logits(&[1, 2]).unwrap();
+            let _ = stepped.step(3).unwrap();
+            let step_logits = stepped.step(4).unwrap();
+            assert_logits_close(&full, &step_logits, 1e-4);
+        }
+    }
+
+    #[test]
+    fn llama_model_prefix_changes_logits() {
+        let mut model = tiny_llama(false);
+        let short = model.logits(&[1]).unwrap();
+        let long = model.logits(&[1, 2]).unwrap();
+        let max_diff = short
+            .iter()
+            .zip(&long)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff > 1e-3,
+            "prefix did not influence logits: {max_diff}"
+        );
+    }
+
+    #[test]
+    fn llama_model_resets_state_for_new_prompts() {
+        let mut reused = tiny_llama(false);
+        let _ = reused.logits(&[1, 2, 3]).unwrap();
+        let after_reset = reused.logits(&[4, 5]).unwrap();
+        let mut fresh = tiny_llama(false);
+        let fresh_logits = fresh.logits(&[4, 5]).unwrap();
+        assert_logits_close(&after_reset, &fresh_logits, 1e-6);
+    }
+
+    #[test]
+    fn llama_model_step_requires_prompt_logits() {
+        let mut model = tiny_llama(false);
+        let error = model.step(1).unwrap_err().to_string();
+        assert!(error.contains("prior logits call"), "{error}");
     }
 
     #[test]
     fn llama_model_generates_greedy_tokens() {
         let mut llama = tiny_llama(false);
         let tokens = parse_tokens(r#"{"count": 3}"#).unwrap();
-        let generated = generate(&mut llama, &[0, 1], &tokens, &[0.0; 3]).unwrap();
+        let generated = generate(&mut llama, &[0, 1], &tokens, &[]).unwrap();
         assert_eq!(generated.len(), 3);
         assert!(generated.iter().all(|&id| id < 6));
     }
@@ -561,6 +706,24 @@ mod tests {
         let llama = tiny_llama(false);
         assert_eq!(llama.vocab_size(), 6);
         assert_eq!(llama.max_positions(), 8);
+    }
+
+    #[test]
+    fn llama_model_enforces_position_limit() {
+        let mut model = tiny_llama(false);
+        let too_long = vec![0usize; 9];
+        let error = model.logits(&too_long).unwrap_err().to_string();
+        assert!(
+            error.contains("prompt has 9 tokens but the model supports at most 8 positions"),
+            "{error}"
+        );
+        let prompt = [0usize; 8];
+        let _ = model.logits(&prompt).unwrap();
+        let error = model.step(0).unwrap_err().to_string();
+        assert!(
+            error.contains("position 8 exceeds the model's 8 positions"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -608,5 +771,82 @@ mod tests {
             error.contains("config vocab_size is 5 but model.embed_tokens.weight has 6 rows"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn llama_model_requires_lm_head_when_tie_word_embeddings_is_false() {
+        let mut config = tiny_config();
+        config.tie_word_embeddings = Some(false);
+        let error = LlamaModel::new(config, tiny_tensors(false))
+            .err()
+            .expect("missing lm_head with explicit untied embeddings should fail")
+            .to_string();
+        assert!(
+            error.contains("tie_word_embeddings is false but lm_head.weight is missing"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn llama_model_honors_explicit_tied_embeddings() {
+        let mut config = tiny_config();
+        config.tie_word_embeddings = Some(true);
+        let mut model = LlamaModel::new(config, tiny_tensors(true)).unwrap();
+        let tied_logits = model.logits(&[1, 2]).unwrap();
+        let mut untied_tensors = tiny_tensors(true);
+        untied_tensors.remove("lm_head.weight");
+        let mut fallback = LlamaModel::new(tiny_config(), untied_tensors).unwrap();
+        let fallback_logits = fallback.logits(&[1, 2]).unwrap();
+        assert_logits_close(&tied_logits, &fallback_logits, 1e-6);
+    }
+
+    #[test]
+    fn llama_model_rejects_overflowing_dimensions() {
+        let config = LlamaConfig {
+            hidden_size: 8,
+            num_attention_heads: usize::MAX,
+            num_key_value_heads: 1,
+            num_hidden_layers: 0,
+            intermediate_size: 4,
+            vocab_size: None,
+            max_position_embeddings: None,
+            head_dim: 2,
+            rms_norm_eps: 1e-5,
+            rope_theta: 10_000.0,
+            tie_word_embeddings: None,
+        };
+        let error = LlamaModel::new(config, tiny_tensors(false))
+            .err()
+            .expect("overflowing config should fail")
+            .to_string();
+        assert!(
+            error.contains("num_attention_heads * head_dim overflows usize"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn llama_model_rejects_unallocatable_rope() {
+        let config = LlamaConfig {
+            hidden_size: 8,
+            num_attention_heads: 1,
+            num_key_value_heads: 1,
+            num_hidden_layers: 0,
+            intermediate_size: 4,
+            vocab_size: None,
+            max_position_embeddings: None,
+            head_dim: usize::MAX - 1,
+            rms_norm_eps: 1e-5,
+            rope_theta: 10_000.0,
+            tie_word_embeddings: None,
+        };
+        let mut tensors = HashMap::new();
+        add(&mut tensors, "model.embed_tokens.weight", vec![6, 8], 1);
+        add(&mut tensors, "model.norm.weight", vec![8], 2);
+        let error = LlamaModel::new(config, tensors)
+            .err()
+            .expect("unallocatable RoPE frequencies should fail")
+            .to_string();
+        assert!(error.contains("RoPE frequencies"), "{error}");
     }
 }

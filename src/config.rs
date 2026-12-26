@@ -25,6 +25,7 @@ pub struct LlamaConfig {
     pub head_dim: usize,
     pub rms_norm_eps: f32,
     pub rope_theta: f32,
+    pub tie_word_embeddings: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -49,25 +50,61 @@ struct RawLlamaConfig {
     head_dim: Option<usize>,
     #[serde(default = "default_rms_norm_eps")]
     rms_norm_eps: f32,
-    #[serde(default = "default_rope_theta")]
-    rope_theta: f32,
     #[serde(default)]
-    num_experts: Option<usize>,
+    rope_theta: Option<f32>,
     #[serde(default)]
-    num_local_experts: Option<usize>,
+    rope_scaling: Option<serde_json::Value>,
+    #[serde(default)]
+    rope_parameters: Option<serde_json::Value>,
+    #[serde(default)]
+    tie_word_embeddings: Option<bool>,
 }
 
 fn default_rms_norm_eps() -> f32 {
     1e-6
 }
 
-fn default_rope_theta() -> f32 {
-    10_000.0
-}
+const GPT2_MODEL_TYPES: [&str; 1] = ["gpt2"];
+const LLAMA_MODEL_TYPES: [&str; 7] = [
+    "llama", "qwen", "qwen2", "qwen2_5", "qwen2.5", "qwen3", "mistral",
+];
+const MOE_KEYS: [&str; 7] = [
+    "num_experts",
+    "num_local_experts",
+    "num_experts_per_tok",
+    "moe_intermediate_size",
+    "shared_expert_intermediate_size",
+    "n_routed_experts",
+    "n_shared_experts",
+];
 
 pub fn parse_config(text: &str) -> Result<ModelConfig> {
     let value: serde_json::Value =
         serde_json::from_str(text).context("config.json is not valid JSON")?;
+    let model_type = value
+        .get("model_type")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_ascii_lowercase);
+    if let Some(model_type) = &model_type {
+        reject_moe(&value, Some(model_type))?;
+        if GPT2_MODEL_TYPES.contains(&model_type.as_str()) {
+            let config: Gpt2Config = serde_json::from_value(value).context(
+                "config.json is not a valid GPT-2 config (needs n_embd, n_head, n_layer)",
+            )?;
+            validate_gpt2(&config)?;
+            return Ok(ModelConfig::Gpt2(config));
+        }
+        if LLAMA_MODEL_TYPES.contains(&model_type.as_str()) {
+            let raw: RawLlamaConfig = serde_json::from_value(value).context(
+                "config.json is not a valid Llama/Qwen config (needs hidden_size, num_attention_heads, num_hidden_layers, intermediate_size)",
+            )?;
+            return Ok(ModelConfig::Llama(resolve_llama(raw)?));
+        }
+        bail!(
+            "config.json: unsupported model_type {model_type:?}; supported model types: gpt2, llama, qwen2, qwen3, mistral"
+        );
+    }
+    reject_moe(&value, None)?;
     if value.get("n_embd").is_some() {
         let config: Gpt2Config = serde_json::from_value(value)
             .context("config.json is not a valid GPT-2 config (needs n_embd, n_head, n_layer)")?;
@@ -90,7 +127,30 @@ pub fn read_config(path: &str) -> Result<ModelConfig> {
     parse_config(&text)
 }
 
+fn reject_moe(value: &serde_json::Value, model_type: Option<&str>) -> Result<()> {
+    if let Some(model_type) = model_type
+        && (model_type.contains("moe") || model_type == "mixtral")
+    {
+        bail!(
+            "config.json: mixture-of-experts models ({model_type}) are not supported; only dense decoders are"
+        );
+    }
+    if let Some(object) = value.as_object() {
+        for key in MOE_KEYS {
+            if object.get(key).is_some_and(|value| !value.is_null()) {
+                bail!(
+                    "config.json: mixture-of-experts models ({key} is set) are not supported; only dense decoders are"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_gpt2(config: &Gpt2Config) -> Result<()> {
+    if config.n_embd == 0 {
+        bail!("n_embd must be greater than 0");
+    }
     if config.n_head == 0 || !config.n_embd.is_multiple_of(config.n_head) {
         bail!(
             "n_embd {} must be divisible by n_head {}",
@@ -102,9 +162,6 @@ fn validate_gpt2(config: &Gpt2Config) -> Result<()> {
 }
 
 fn resolve_llama(raw: RawLlamaConfig) -> Result<LlamaConfig> {
-    if raw.num_experts.is_some() || raw.num_local_experts.is_some() {
-        bail!("config.json: mixture-of-experts models are not supported; only dense decoders are");
-    }
     if raw.hidden_size == 0 {
         bail!("config.json: hidden_size must be greater than 0");
     }
@@ -137,18 +194,19 @@ fn resolve_llama(raw: RawLlamaConfig) -> Result<LlamaConfig> {
             raw.num_attention_heads
         );
     }
+    raw.num_attention_heads
+        .checked_mul(head_dim)
+        .context("config.json: num_attention_heads * head_dim overflows usize")?;
+    num_key_value_heads
+        .checked_mul(head_dim)
+        .context("config.json: num_key_value_heads * head_dim overflows usize")?;
     if !raw.rms_norm_eps.is_finite() || raw.rms_norm_eps <= 0.0 {
         bail!(
             "config.json: rms_norm_eps must be a positive number, got {}",
             raw.rms_norm_eps
         );
     }
-    if !raw.rope_theta.is_finite() || raw.rope_theta <= 0.0 {
-        bail!(
-            "config.json: rope_theta must be a positive number, got {}",
-            raw.rope_theta
-        );
-    }
+    let rope_theta = resolve_rope_theta(&raw)?;
     Ok(LlamaConfig {
         hidden_size: raw.hidden_size,
         num_attention_heads: raw.num_attention_heads,
@@ -159,8 +217,60 @@ fn resolve_llama(raw: RawLlamaConfig) -> Result<LlamaConfig> {
         max_position_embeddings: raw.max_position_embeddings,
         head_dim,
         rms_norm_eps: raw.rms_norm_eps,
-        rope_theta: raw.rope_theta,
+        rope_theta,
+        tie_word_embeddings: raw.tie_word_embeddings,
     })
+}
+
+fn resolve_rope_theta(raw: &RawLlamaConfig) -> Result<f32> {
+    let mut theta = raw.rope_theta;
+    resolve_rope_object(raw.rope_parameters.as_ref(), "rope_parameters", &mut theta)?;
+    resolve_rope_object(raw.rope_scaling.as_ref(), "rope_scaling", &mut theta)?;
+    let theta = theta.unwrap_or(10_000.0);
+    if !theta.is_finite() || theta <= 0.0 {
+        bail!("config.json: rope_theta must be a positive number, got {theta}");
+    }
+    Ok(theta)
+}
+
+fn resolve_rope_object(
+    value: Option<&serde_json::Value>,
+    field: &str,
+    theta: &mut Option<f32>,
+) -> Result<()> {
+    let Some(value) = value else {
+        return Ok(());
+    };
+    if value.is_null() {
+        return Ok(());
+    }
+    let object = value
+        .as_object()
+        .with_context(|| format!("config.json: {field} must be an object"))?;
+    if object.is_empty() {
+        return Ok(());
+    }
+    if let Some(rope_type) = object.get("rope_type").or_else(|| object.get("type")) {
+        let rope_type = rope_type
+            .as_str()
+            .with_context(|| format!("config.json: {field}.rope_type must be a string"))?;
+        if rope_type != "default" {
+            bail!(
+                "config.json: RoPE variant {rope_type:?} in {field} is not supported; only default RoPE is implemented"
+            );
+        }
+    } else if object.keys().any(|key| key != "rope_theta") {
+        bail!("config.json: unsupported RoPE settings in {field}");
+    }
+    if theta.is_none()
+        && let Some(value) = object.get("rope_theta")
+    {
+        let value = value
+            .as_f64()
+            .with_context(|| format!("config.json: {field}.rope_theta must be a number"))?;
+        *theta = Some(value as f32);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -215,6 +325,7 @@ mod tests {
         assert_eq!(config.rope_theta, 10_000.0);
         assert_eq!(config.vocab_size, None);
         assert_eq!(config.max_position_embeddings, None);
+        assert_eq!(config.tie_word_embeddings, None);
     }
 
     #[test]
@@ -273,6 +384,18 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.contains("mixture-of-experts"), "{error}");
+        let error = parse_config(
+            r#"{"model_type": "qwen3_moe", "hidden_size": 8, "num_attention_heads": 4, "num_hidden_layers": 1, "intermediate_size": 4}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("mixture-of-experts"), "{error}");
+        let error = parse_config(
+            r#"{"hidden_size": 8, "num_attention_heads": 4, "num_hidden_layers": 1, "intermediate_size": 4, "num_experts_per_tok": 2}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("mixture-of-experts"), "{error}");
     }
 
     #[test]
@@ -280,6 +403,82 @@ mod tests {
         let error = parse_config(r#"{"model_type": "bert"}"#)
             .unwrap_err()
             .to_string();
+        assert!(error.contains("unsupported model_type \"bert\""), "{error}");
+        let error = parse_config(r#"{"n_layer": 1}"#).unwrap_err().to_string();
         assert!(error.contains("cannot detect architecture"), "{error}");
+    }
+
+    #[test]
+    fn parse_config_rejects_incompatible_model_type_with_llama_fields() {
+        let error = parse_config(
+            r#"{"model_type": "bert", "hidden_size": 8, "num_attention_heads": 4, "num_hidden_layers": 1, "intermediate_size": 4}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("unsupported model_type \"bert\""), "{error}");
+    }
+
+    #[test]
+    fn parse_config_rejects_zero_gpt2_embedding_width() {
+        let error = parse_config(r#"{"n_embd": 0, "n_head": 1, "n_layer": 1}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("n_embd must be greater than 0"), "{error}");
+    }
+
+    #[test]
+    fn parse_config_rejects_overflowing_llama_derived_dimensions() {
+        let error = parse_config(
+            r#"{"hidden_size": 8, "num_attention_heads": 9223372036854775812, "head_dim": 2, "num_hidden_layers": 1, "intermediate_size": 4}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("num_attention_heads * head_dim overflows usize"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn parse_config_reads_tie_word_embeddings() {
+        let ModelConfig::Llama(config) = parse_config(
+            r#"{"hidden_size": 8, "num_attention_heads": 4, "num_hidden_layers": 1, "intermediate_size": 4, "tie_word_embeddings": false}"#,
+        )
+        .unwrap()
+        else {
+            panic!("expected a Llama config");
+        };
+        assert_eq!(config.tie_word_embeddings, Some(false));
+    }
+
+    #[test]
+    fn parse_config_honors_nested_rope_parameters() {
+        let ModelConfig::Llama(config) = parse_config(
+            r#"{"hidden_size": 8, "num_attention_heads": 4, "num_hidden_layers": 1, "intermediate_size": 4, "rope_parameters": {"rope_type": "default", "rope_theta": 64}}"#,
+        )
+        .unwrap()
+        else {
+            panic!("expected a Llama config");
+        };
+        assert_eq!(config.rope_theta, 64.0);
+    }
+
+    #[test]
+    fn parse_config_rejects_unsupported_rope_variants() {
+        for scaling in [
+            r#""rope_scaling": {"rope_type": "linear", "factor": 2.0}"#,
+            r#""rope_scaling": {"type": "dynamic", "factor": 2.0}"#,
+            r#""rope_parameters": {"rope_type": "yarn", "rope_theta": 64}"#,
+            r#""rope_scaling": {"factor": 2.0}"#,
+        ] {
+            let text = format!(
+                r#"{{"hidden_size": 8, "num_attention_heads": 4, "num_hidden_layers": 1, "intermediate_size": 4, {scaling}}}"#
+            );
+            let error = parse_config(&text).unwrap_err().to_string();
+            assert!(
+                error.contains("not supported") || error.contains("unsupported RoPE"),
+                "{error}"
+            );
+        }
     }
 }

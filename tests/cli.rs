@@ -1,6 +1,7 @@
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 const SAMPLE_LOGITS: [f32; 12] = [
     -0.004482819,
@@ -18,18 +19,8 @@ const SAMPLE_LOGITS: [f32; 12] = [
 ];
 
 const LLAMA_SAMPLE_LOGITS: [f32; 12] = [
-    3.0613587,
-    1.8224746,
-    -0.042746305,
-    -2.8513837,
-    0.61215746,
-    -1.611825,
-    -0.66464454,
-    -1.791574,
-    2.7510638,
-    1.9294745,
-    -0.18231425,
-    -0.09020532,
+    -2.0202758, -1.5982224, -0.7426725, 0.17214574, -0.7481325, -1.9994395, -1.3963823, -1.674614,
+    0.7831962, -0.7491616, -0.9712773, -0.6938702,
 ];
 
 fn sample(name: &str) -> String {
@@ -46,6 +37,23 @@ fn run(args: &[&str]) -> Output {
         .args(args)
         .output()
         .expect("running the engine binary")
+}
+
+fn run_with_stdin(args: &[&str], input: &str) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_gpt2-inference-engine"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawning the engine binary");
+    child
+        .stdin
+        .take()
+        .expect("stdin pipe")
+        .write_all(input.as_bytes())
+        .expect("writing stdin");
+    child.wait_with_output().expect("waiting for the engine")
 }
 
 fn stdout(output: &Output) -> String {
@@ -120,7 +128,7 @@ fn generate_greedy_matches_llama_sample_model() {
     ]);
     assert!(output.status.success(), "stderr: {}", stderr(&output));
     let generated: Vec<usize> = serde_json::from_str(&stdout(&output)).expect("generated JSON");
-    assert_eq!(generated, vec![0, 0, 0, 0]);
+    assert_eq!(generated, vec![8, 2, 3, 2]);
 }
 
 #[test]
@@ -135,6 +143,133 @@ fn gpt2_only_commands_reject_llama_configs() {
     assert!(!output.status.success());
     assert!(
         stderr(&output).contains("only supports GPT-2 configs"),
+        "stderr: {}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn rejects_overflowing_generation_count_without_panicking() {
+    let tokens = temp_file("huge-count", r#"{"count": 18446744073709551615}"#);
+    let output = run(&[
+        "generate",
+        &sample("model.safetensors"),
+        &sample("config.json"),
+        &sample("ids.json"),
+        &tokens,
+    ]);
+    let _ = fs::remove_file(&tokens);
+    assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+    assert!(
+        stderr(&output).contains("generation request is too large"),
+        "stderr: {}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn rejects_position_overflow_before_reading_randoms() {
+    let tokens = temp_file("overflow-positions", r#"{"count": 15, "temperature": 1.0}"#);
+    let output = run(&[
+        "generate",
+        &sample("model.safetensors"),
+        &sample("config.json"),
+        &sample("ids.json"),
+        &tokens,
+    ]);
+    let _ = fs::remove_file(&tokens);
+    assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+    assert!(
+        stderr(&output).contains("needs 17 positions"),
+        "stderr: {}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn sampling_reads_randoms_from_stdin() {
+    let tokens = temp_file("sample-one", r#"{"count": 1, "temperature": 1.0}"#);
+    let output = run_with_stdin(
+        &[
+            "generate",
+            &sample("llama/model.safetensors"),
+            &sample("llama/config.json"),
+            &sample("llama/ids.json"),
+            &tokens,
+        ],
+        "0.0\n",
+    );
+    let _ = fs::remove_file(&tokens);
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    let values: Vec<usize> = serde_json::from_str(&stdout(&output)).expect("generated JSON");
+    assert_eq!(values.len(), 1);
+    assert!(values[0] < 12);
+}
+
+#[test]
+fn rejects_out_of_range_random_numbers() {
+    let tokens = temp_file("sample-bad-random", r#"{"count": 1, "temperature": 1.0}"#);
+    for random in ["-1", "1", "NaN", "inf"] {
+        let output = run_with_stdin(
+            &[
+                "generate",
+                &sample("llama/model.safetensors"),
+                &sample("llama/config.json"),
+                &sample("llama/ids.json"),
+                &tokens,
+            ],
+            &format!("{random}\n"),
+        );
+        assert!(
+            !output.status.success(),
+            "random {random} unexpectedly succeeded"
+        );
+        assert!(
+            stderr(&output).contains("random number 1 must be in [0, 1)"),
+            "random {random}: {}",
+            stderr(&output)
+        );
+    }
+    let _ = fs::remove_file(&tokens);
+}
+
+#[test]
+fn rejects_missing_random_numbers() {
+    let tokens = temp_file(
+        "sample-missing-random",
+        r#"{"count": 2, "temperature": 1.0}"#,
+    );
+    let output = run_with_stdin(
+        &[
+            "generate",
+            &sample("llama/model.safetensors"),
+            &sample("llama/config.json"),
+            &sample("llama/ids.json"),
+            &tokens,
+        ],
+        "0.5\n",
+    );
+    let _ = fs::remove_file(&tokens);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("missing random number 2"),
+        "stderr: {}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn rejects_layers_outside_declared_model() {
+    let output = run(&[
+        "attn",
+        &sample("model.safetensors"),
+        &sample("config.json"),
+        "1",
+        &sample("ids.json"),
+    ]);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("layer 1 is out of range for n_layer 1"),
         "stderr: {}",
         stderr(&output)
     );

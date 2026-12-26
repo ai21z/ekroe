@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 use crate::config::Gpt2Config;
 use crate::math::{dot, linear, softmax};
 use crate::model::Model;
-use crate::tensors::{Tensor, columns, row, row_count, tensor};
+use crate::tensors::{Tensor, columns, expect_shape, row, row_count, tensor};
 
 #[derive(Debug)]
 pub struct LayerCache {
@@ -33,13 +33,14 @@ pub fn attention(
 ) -> Result<Vec<Vec<f32>>> {
     let n_embd = config.n_embd;
     let n_head = config.n_head;
+    if n_embd == 0 || n_head == 0 || !n_embd.is_multiple_of(n_head) {
+        bail!("n_embd {n_embd} must be a positive multiple of n_head {n_head}");
+    }
     let head_size = n_embd / n_head;
+    let expected_qkv = n_embd.checked_mul(3).context("n_embd is too large")?;
     let qkv_width = columns(c_attn_weight)?;
-    if qkv_width != 3 * n_embd {
-        bail!(
-            "c_attn.weight must have {} columns, found {qkv_width}",
-            3 * n_embd
-        );
+    if qkv_width != expected_qkv {
+        bail!("c_attn.weight must have {expected_qkv} columns, found {qkv_width}");
     }
     let scale = (head_size as f32).sqrt();
     let mut outputs = Vec::with_capacity(rows.len());
@@ -120,9 +121,21 @@ fn mlp(
 }
 
 fn residual_add(rows: &[Vec<f32>], delta: Vec<Vec<f32>>) -> Vec<Vec<f32>> {
+    assert_eq!(
+        rows.len(),
+        delta.len(),
+        "residual rows must match delta rows"
+    );
     rows.iter()
         .zip(delta)
-        .map(|(row, out)| row.iter().zip(out).map(|(a, b)| a + b).collect())
+        .map(|(row, out)| {
+            assert_eq!(
+                row.len(),
+                out.len(),
+                "residual row width must match delta width"
+            );
+            row.iter().zip(out).map(|(a, b)| a + b).collect()
+        })
         .collect()
 }
 
@@ -268,21 +281,87 @@ pub struct Gpt2Model {
     caches: Vec<LayerCache>,
     vocab_size: usize,
     max_positions: usize,
+    next_position: Option<usize>,
 }
 
 impl Gpt2Model {
     pub fn new(config: Gpt2Config, tensors: HashMap<String, Tensor>) -> Result<Self> {
+        if config.n_embd == 0 {
+            bail!("n_embd must be greater than 0");
+        }
+        if config.n_head == 0 || !config.n_embd.is_multiple_of(config.n_head) {
+            bail!(
+                "n_embd {} must be divisible by n_head {}",
+                config.n_embd,
+                config.n_head
+            );
+        }
+        let qkv_width = config
+            .n_embd
+            .checked_mul(3)
+            .context("n_embd is too large")?;
         let wte = tensor(&tensors, "wte.weight")?;
         let wpe = tensor(&tensors, "wpe.weight")?;
         check_config_matches(&config, wte, wpe)?;
         let vocab_size = row_count(wte)?;
         let max_positions = row_count(wpe)?;
+        expect_shape(&tensors, "wte.weight", &[vocab_size, config.n_embd])?;
+        expect_shape(&tensors, "wpe.weight", &[max_positions, config.n_embd])?;
+        expect_shape(&tensors, "ln_f.weight", &[config.n_embd])?;
+        expect_shape(&tensors, "ln_f.bias", &[config.n_embd])?;
+        for layer in 0..config.n_layer {
+            let prefix = format!("h.{layer}");
+            let attn = format!("{prefix}.attn");
+            let mlp = format!("{prefix}.mlp");
+            expect_shape(&tensors, &format!("{prefix}.ln_1.weight"), &[config.n_embd])?;
+            expect_shape(&tensors, &format!("{prefix}.ln_1.bias"), &[config.n_embd])?;
+            expect_shape(
+                &tensors,
+                &format!("{attn}.c_attn.weight"),
+                &[config.n_embd, qkv_width],
+            )?;
+            expect_shape(&tensors, &format!("{attn}.c_attn.bias"), &[qkv_width])?;
+            expect_shape(
+                &tensors,
+                &format!("{attn}.c_proj.weight"),
+                &[config.n_embd, config.n_embd],
+            )?;
+            expect_shape(&tensors, &format!("{attn}.c_proj.bias"), &[config.n_embd])?;
+            expect_shape(&tensors, &format!("{prefix}.ln_2.weight"), &[config.n_embd])?;
+            expect_shape(&tensors, &format!("{prefix}.ln_2.bias"), &[config.n_embd])?;
+            let fc_weight = tensor(&tensors, &format!("{mlp}.c_fc.weight"))?;
+            let [fc_rows, fc_cols] = fc_weight.shape.as_slice() else {
+                bail!("{mlp}.c_fc.weight must have shape [in, out]");
+            };
+            let fc_rows =
+                usize::try_from(*fc_rows).context("c_fc.weight row count does not fit in usize")?;
+            if fc_rows != config.n_embd {
+                bail!(
+                    "{mlp}.c_fc.weight has shape {:?} but expected first dimension {}",
+                    fc_weight.shape,
+                    config.n_embd
+                );
+            }
+            let inner = usize::try_from(*fc_cols)
+                .context("c_fc.weight output width does not fit in usize")?;
+            if inner == 0 {
+                bail!("{mlp}.c_fc.weight must have a positive output width");
+            }
+            expect_shape(&tensors, &format!("{mlp}.c_fc.bias"), &[inner])?;
+            expect_shape(
+                &tensors,
+                &format!("{mlp}.c_proj.weight"),
+                &[inner, config.n_embd],
+            )?;
+            expect_shape(&tensors, &format!("{mlp}.c_proj.bias"), &[config.n_embd])?;
+        }
         Ok(Self {
             config,
             tensors,
             caches: Vec::new(),
             vocab_size,
             max_positions,
+            next_position: None,
         })
     }
 }
@@ -300,6 +379,7 @@ impl Model for Gpt2Model {
         if ids.is_empty() {
             bail!("ids.json must contain at least one token");
         }
+        self.next_position = None;
         let wte = tensor(&self.tensors, "wte.weight")?;
         let wpe = tensor(&self.tensors, "wpe.weight")?;
         let lnf_weight = tensor(&self.tensors, "ln_f.weight")?;
@@ -311,10 +391,27 @@ impl Model for Gpt2Model {
         for (layer, cache) in self.caches.iter_mut().enumerate() {
             rows = block_layer(&rows, &self.tensors, layer, &self.config, cache)?;
         }
-        token_logits(&rows, wte, lnf_weight, lnf_bias)
+        let logits = token_logits(&rows, wte, lnf_weight, lnf_bias)?;
+        self.next_position = Some(ids.len());
+        Ok(logits)
     }
 
-    fn step(&mut self, token: usize, position: usize) -> Result<Vec<f32>> {
+    fn step(&mut self, token: usize) -> Result<Vec<f32>> {
+        let position = self
+            .next_position
+            .context("step requires a prior logits call")?;
+        if token >= self.vocab_size {
+            bail!(
+                "token id {token} is outside the vocabulary ({} tokens)",
+                self.vocab_size
+            );
+        }
+        if position >= self.max_positions {
+            bail!(
+                "position {position} exceeds the model's {} positions",
+                self.max_positions
+            );
+        }
         let wte = tensor(&self.tensors, "wte.weight")?;
         let wpe = tensor(&self.tensors, "wpe.weight")?;
         let lnf_weight = tensor(&self.tensors, "ln_f.weight")?;
@@ -323,7 +420,9 @@ impl Model for Gpt2Model {
         for (layer, cache) in self.caches.iter_mut().enumerate() {
             row = block_row(row, &self.tensors, layer, &self.config, cache)?;
         }
-        row_logits(&row, wte, lnf_weight, lnf_bias)
+        let logits = row_logits(&row, wte, lnf_weight, lnf_bias)?;
+        self.next_position = Some(position + 1);
+        Ok(logits)
     }
 }
 
@@ -479,7 +578,7 @@ mod tests {
         };
         let mut model = Gpt2Model::new(config, tensors).unwrap();
         let tokens = parse_tokens(r#"{"count": 2}"#).unwrap();
-        let generated = crate::model::generate(&mut model, &[0], &tokens, &[0.0; 2]).unwrap();
+        let generated = crate::model::generate(&mut model, &[0], &tokens, &[]).unwrap();
         assert_eq!(generated, vec![1, 1]);
     }
 
@@ -539,11 +638,12 @@ mod tests {
     }
 
     #[test]
-    fn embed_row_matches_embedding_rows() {
+    fn embed_row_matches_explicit_embedding_sums() {
         let wte = tensor(vec![2, 2], vec![1.0, 0.0, 0.0, 1.0]);
         let wpe = tensor(vec![4, 2], vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 3.0, 0.0]);
         let ids = [1, 0, 1];
         let rows = embedding_rows(&ids, &wte, &wpe).unwrap();
+        assert_eq!(rows, vec![vec![0.0, 1.0], vec![2.0, 0.0], vec![0.0, 2.0]]);
         for (position, &id) in ids.iter().enumerate() {
             assert_eq!(embed_row(id, position, &wte, &wpe).unwrap(), rows[position]);
         }
@@ -591,105 +691,118 @@ mod tests {
         );
     }
 
+    fn fill(len: usize, seed: usize) -> Vec<f32> {
+        let mut state = (seed as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xDEAD_BEEF_CAFE_BABE;
+        (0..len)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let value = ((state >> 33) as u32) as f32 / u32::MAX as f32;
+                (value - 0.5) * 0.8
+            })
+            .collect()
+    }
+
+    fn add(tensors: &mut HashMap<String, Tensor>, name: &str, shape: Vec<u64>, seed: usize) {
+        let len = shape.iter().map(|&dim| dim as usize).product();
+        tensors.insert(name.to_string(), tensor(shape, fill(len, seed)));
+    }
+
     fn tiny_model() -> Gpt2Model {
-        let mut tensors = HashMap::new();
-        tensors.insert(
-            "wte.weight".to_string(),
-            tensor(vec![4, 2], vec![0.5, -0.5, 0.25, 0.75, -1.0, 0.5, 0.1, 0.2]),
-        );
-        tensors.insert(
-            "wpe.weight".to_string(),
-            tensor(vec![4, 2], vec![0.0, 0.0, 0.1, 0.0, 0.0, 0.1, 0.2, 0.2]),
-        );
-        tensors.insert("ln_f.weight".to_string(), tensor(vec![2], vec![1.0, 1.0]));
-        tensors.insert("ln_f.bias".to_string(), tensor(vec![2], vec![0.0, 0.0]));
         let config = Gpt2Config {
-            n_embd: 2,
-            n_head: 1,
-            n_layer: 1,
-            n_positions: Some(4),
-            vocab_size: Some(4),
+            n_embd: 4,
+            n_head: 2,
+            n_layer: 2,
+            n_positions: Some(8),
+            vocab_size: Some(6),
         };
-        let insert = |tensors: &mut HashMap<String, Tensor>,
-                      name: &str,
-                      shape: Vec<u64>,
-                      values: Vec<f32>| {
-            tensors.insert(name.to_string(), tensor(shape, values));
-        };
-        let prefix = "h.0";
-        insert(
-            &mut tensors,
-            &format!("{prefix}.ln_1.weight"),
-            vec![2],
-            vec![1.0, 1.0],
-        );
-        insert(
-            &mut tensors,
-            &format!("{prefix}.ln_1.bias"),
-            vec![2],
-            vec![0.0, 0.0],
-        );
-        insert(
-            &mut tensors,
-            &format!("{prefix}.attn.c_attn.weight"),
-            vec![2, 6],
-            vec![0.1; 12],
-        );
-        insert(
-            &mut tensors,
-            &format!("{prefix}.attn.c_attn.bias"),
-            vec![6],
-            vec![0.0; 6],
-        );
-        insert(
-            &mut tensors,
-            &format!("{prefix}.attn.c_proj.weight"),
-            vec![2, 2],
-            vec![0.2, -0.1, 0.3, 0.4],
-        );
-        insert(
-            &mut tensors,
-            &format!("{prefix}.attn.c_proj.bias"),
-            vec![2],
-            vec![0.0, 0.0],
-        );
-        insert(
-            &mut tensors,
-            &format!("{prefix}.ln_2.weight"),
-            vec![2],
-            vec![1.0, 1.0],
-        );
-        insert(
-            &mut tensors,
-            &format!("{prefix}.ln_2.bias"),
-            vec![2],
-            vec![0.0, 0.0],
-        );
-        insert(
-            &mut tensors,
-            &format!("{prefix}.mlp.c_fc.weight"),
-            vec![2, 8],
-            vec![0.05; 16],
-        );
-        insert(
-            &mut tensors,
-            &format!("{prefix}.mlp.c_fc.bias"),
-            vec![8],
-            vec![0.0; 8],
-        );
-        insert(
-            &mut tensors,
-            &format!("{prefix}.mlp.c_proj.weight"),
-            vec![8, 2],
-            vec![0.05; 16],
-        );
-        insert(
-            &mut tensors,
-            &format!("{prefix}.mlp.c_proj.bias"),
-            vec![2],
-            vec![0.0, 0.0],
-        );
+        let mut tensors = HashMap::new();
+        add(&mut tensors, "wte.weight", vec![6, 4], 1);
+        add(&mut tensors, "wpe.weight", vec![8, 4], 2);
+        add(&mut tensors, "ln_f.weight", vec![4], 3);
+        add(&mut tensors, "ln_f.bias", vec![4], 4);
+        for layer in 0..2 {
+            let prefix = format!("h.{layer}");
+            let attn = format!("{prefix}.attn");
+            let mlp = format!("{prefix}.mlp");
+            let seed = 10 + layer * 10;
+            add(
+                &mut tensors,
+                &format!("{prefix}.ln_1.weight"),
+                vec![4],
+                seed,
+            );
+            add(
+                &mut tensors,
+                &format!("{prefix}.ln_1.bias"),
+                vec![4],
+                seed + 1,
+            );
+            add(
+                &mut tensors,
+                &format!("{attn}.c_attn.weight"),
+                vec![4, 12],
+                seed + 2,
+            );
+            add(
+                &mut tensors,
+                &format!("{attn}.c_attn.bias"),
+                vec![12],
+                seed + 3,
+            );
+            add(
+                &mut tensors,
+                &format!("{attn}.c_proj.weight"),
+                vec![4, 4],
+                seed + 4,
+            );
+            add(
+                &mut tensors,
+                &format!("{attn}.c_proj.bias"),
+                vec![4],
+                seed + 5,
+            );
+            add(
+                &mut tensors,
+                &format!("{prefix}.ln_2.weight"),
+                vec![4],
+                seed + 6,
+            );
+            add(
+                &mut tensors,
+                &format!("{prefix}.ln_2.bias"),
+                vec![4],
+                seed + 7,
+            );
+            add(
+                &mut tensors,
+                &format!("{mlp}.c_fc.weight"),
+                vec![4, 8],
+                seed + 8,
+            );
+            add(&mut tensors, &format!("{mlp}.c_fc.bias"), vec![8], seed + 9);
+            add(
+                &mut tensors,
+                &format!("{mlp}.c_proj.weight"),
+                vec![8, 4],
+                seed + 10,
+            );
+            add(
+                &mut tensors,
+                &format!("{mlp}.c_proj.bias"),
+                vec![4],
+                seed + 11,
+            );
+        }
         Gpt2Model::new(config, tensors).unwrap()
+    }
+
+    fn assert_logits_close(left: &[f32], right: &[f32], tolerance: f32) {
+        assert_eq!(left.len(), right.len());
+        for (a, b) in left.iter().zip(right) {
+            assert!((a - b).abs() < tolerance, "{a} != {b}");
+        }
     }
 
     #[test]
@@ -698,17 +811,135 @@ mod tests {
         let full = direct.logits(&[1, 2, 3]).unwrap();
         let mut stepped = tiny_model();
         let _prompt = stepped.logits(&[1, 2]).unwrap();
-        let step_logits = stepped.step(3, 2).unwrap();
-        assert_eq!(full.len(), 4);
-        for (a, b) in full.iter().zip(&step_logits) {
-            assert!((a - b).abs() < 1e-6, "{a} != {b}");
-        }
+        let step_logits = stepped.step(3).unwrap();
+        assert_eq!(full.len(), 6);
+        assert_logits_close(&full, &step_logits, 1e-5);
+    }
+
+    #[test]
+    fn gpt2_model_multiple_steps_match_full_forward() {
+        let mut direct = tiny_model();
+        let full = direct.logits(&[1, 2, 3, 4]).unwrap();
+        let mut stepped = tiny_model();
+        let _prompt = stepped.logits(&[1, 2]).unwrap();
+        let _ = stepped.step(3).unwrap();
+        let step4 = stepped.step(4).unwrap();
+        assert_eq!(full.len(), 6);
+        assert_logits_close(&full, &step4, 1e-5);
+    }
+
+    #[test]
+    fn gpt2_model_prefix_changes_logits() {
+        let mut model = tiny_model();
+        let short = model.logits(&[1]).unwrap();
+        let long = model.logits(&[1, 2]).unwrap();
+        let max_diff = short
+            .iter()
+            .zip(&long)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff > 1e-3,
+            "prefix did not influence logits: {max_diff}"
+        );
+    }
+
+    #[test]
+    fn gpt2_model_resets_state_for_new_prompts() {
+        let mut reused = tiny_model();
+        let _ = reused.logits(&[1, 2, 3]).unwrap();
+        let after_reset = reused.logits(&[4, 5]).unwrap();
+        let mut fresh = tiny_model();
+        let fresh_logits = fresh.logits(&[4, 5]).unwrap();
+        assert_logits_close(&after_reset, &fresh_logits, 1e-6);
+    }
+
+    #[test]
+    fn gpt2_model_step_requires_prompt_logits() {
+        let mut model = tiny_model();
+        let error = model.step(1).unwrap_err().to_string();
+        assert!(error.contains("prior logits call"), "{error}");
     }
 
     #[test]
     fn gpt2_model_reports_vocab_and_positions() {
         let model = tiny_model();
-        assert_eq!(model.vocab_size(), 4);
-        assert_eq!(model.max_positions(), 4);
+        assert_eq!(model.vocab_size(), 6);
+        assert_eq!(model.max_positions(), 8);
+    }
+
+    #[test]
+    fn gpt2_model_rejects_bad_shapes() {
+        let config = Gpt2Config {
+            n_embd: 4,
+            n_head: 2,
+            n_layer: 1,
+            n_positions: Some(8),
+            vocab_size: Some(6),
+        };
+        let mut tensors = HashMap::new();
+        add(&mut tensors, "wte.weight", vec![6, 4], 1);
+        add(&mut tensors, "wpe.weight", vec![8, 4], 2);
+        add(&mut tensors, "ln_f.weight", vec![4], 3);
+        add(&mut tensors, "ln_f.bias", vec![4], 4);
+        let error = Gpt2Model::new(config, tensors)
+            .err()
+            .expect("missing layer tensors should fail")
+            .to_string();
+        assert!(error.contains("missing h.0.ln_1.weight"), "{error}");
+    }
+
+    #[test]
+    fn gpt2_model_rejects_truncated_mlp_projection() {
+        let config = Gpt2Config {
+            n_embd: 4,
+            n_head: 2,
+            n_layer: 1,
+            n_positions: Some(8),
+            vocab_size: Some(6),
+        };
+        let mut tensors = HashMap::new();
+        add(&mut tensors, "wte.weight", vec![6, 4], 1);
+        add(&mut tensors, "wpe.weight", vec![8, 4], 2);
+        add(&mut tensors, "ln_f.weight", vec![4], 3);
+        add(&mut tensors, "ln_f.bias", vec![4], 4);
+        add(&mut tensors, "h.0.ln_1.weight", vec![4], 5);
+        add(&mut tensors, "h.0.ln_1.bias", vec![4], 6);
+        add(&mut tensors, "h.0.attn.c_attn.weight", vec![4, 12], 7);
+        add(&mut tensors, "h.0.attn.c_attn.bias", vec![12], 8);
+        add(&mut tensors, "h.0.attn.c_proj.weight", vec![4, 4], 9);
+        add(&mut tensors, "h.0.attn.c_proj.bias", vec![4], 10);
+        add(&mut tensors, "h.0.ln_2.weight", vec![4], 11);
+        add(&mut tensors, "h.0.ln_2.bias", vec![4], 12);
+        add(&mut tensors, "h.0.mlp.c_fc.weight", vec![4, 8], 13);
+        add(&mut tensors, "h.0.mlp.c_fc.bias", vec![8], 14);
+        add(&mut tensors, "h.0.mlp.c_proj.weight", vec![8, 9], 15);
+        add(&mut tensors, "h.0.mlp.c_proj.bias", vec![9], 16);
+        let error = Gpt2Model::new(config, tensors)
+            .err()
+            .expect("mismatched MLP projection should fail")
+            .to_string();
+        assert!(error.contains("h.0.mlp.c_proj.weight has shape"), "{error}");
+    }
+
+    #[test]
+    fn gpt2_model_rejects_overflowing_config_dimensions() {
+        let config = Gpt2Config {
+            n_embd: usize::MAX,
+            n_head: usize::MAX,
+            n_layer: 0,
+            n_positions: None,
+            vocab_size: None,
+        };
+        let mut tensors = HashMap::new();
+        add(&mut tensors, "wte.weight", vec![2, 2], 1);
+        add(&mut tensors, "wpe.weight", vec![2, 2], 2);
+        add(&mut tensors, "ln_f.weight", vec![2], 3);
+        add(&mut tensors, "ln_f.bias", vec![2], 4);
+        let error = Gpt2Model::new(config, tensors)
+            .err()
+            .expect("overflowing n_embd should fail")
+            .to_string();
+        assert!(error.contains("n_embd is too large"), "{error}");
     }
 }

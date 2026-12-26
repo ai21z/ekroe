@@ -1,18 +1,18 @@
 use std::collections::HashMap;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 use crate::config::ModelConfig;
 use crate::gpt2::Gpt2Model;
 use crate::llama::LlamaModel;
-use crate::sampling::{Tokens, argmax, sample_token};
+use crate::sampling::{Tokens, argmax, ensure_finite_logits, sample_token};
 use crate::tensors::Tensor;
 
 pub trait Model {
     fn vocab_size(&self) -> usize;
     fn max_positions(&self) -> usize;
     fn logits(&mut self, ids: &[usize]) -> Result<Vec<f32>>;
-    fn step(&mut self, token: usize, position: usize) -> Result<Vec<f32>>;
+    fn step(&mut self, token: usize) -> Result<Vec<f32>>;
 }
 
 pub fn load_model(
@@ -25,12 +25,7 @@ pub fn load_model(
     }
 }
 
-pub fn generate(
-    model: &mut dyn Model,
-    ids: &[usize],
-    tokens: &Tokens,
-    randoms: &[f32],
-) -> Result<Vec<usize>> {
+pub fn validate_generation(model: &dyn Model, ids: &[usize], tokens: &Tokens) -> Result<()> {
     if ids.is_empty() {
         bail!("ids.json must contain at least one token");
     }
@@ -42,7 +37,13 @@ pub fn generate(
             );
         }
     }
-    let needed_positions = ids.len().saturating_add(tokens.count.saturating_sub(1));
+    if tokens.count == 0 {
+        return Ok(());
+    }
+    let needed_positions = ids
+        .len()
+        .checked_add(tokens.count - 1)
+        .context("generation request is too large")?;
     if needed_positions > model.max_positions() {
         bail!(
             "generation needs {needed_positions} positions ({} prompt tokens, {} generated) but the model only has {} positions",
@@ -51,18 +52,47 @@ pub fn generate(
             model.max_positions()
         );
     }
+    Ok(())
+}
+
+pub fn generate(
+    model: &mut dyn Model,
+    ids: &[usize],
+    tokens: &Tokens,
+    randoms: &[f64],
+) -> Result<Vec<usize>> {
+    validate_generation(model, ids, tokens)?;
+    if tokens.temperature.is_some() && randoms.len() < tokens.count {
+        bail!(
+            "missing random number {} for sampling ({} random values for {} tokens)",
+            randoms.len() + 1,
+            randoms.len(),
+            tokens.count
+        );
+    }
+    if tokens.count == 0 {
+        return Ok(Vec::new());
+    }
     let mut logits = model.logits(ids)?;
-    let mut generated = Vec::with_capacity(tokens.count);
-    for (position, (step, &r)) in (ids.len()..).zip(randoms.iter().enumerate()) {
+    ensure_finite_logits(&logits)?;
+    let mut generated = Vec::with_capacity(tokens.count.min(1024));
+    for step in 0..tokens.count {
         let best = match tokens.temperature {
-            Some(temperature) => sample_token(&logits, temperature, tokens.top_p, r)?,
+            Some(temperature) => {
+                let random = randoms
+                    .get(step)
+                    .copied()
+                    .with_context(|| format!("missing random number {} for sampling", step + 1))?;
+                sample_token(&logits, temperature, tokens.top_p, random)?
+            }
             None => argmax(&logits)?,
         };
         generated.push(best);
         if step + 1 == tokens.count {
             break;
         }
-        logits = model.step(best, position)?;
+        logits = model.step(best)?;
+        ensure_finite_logits(&logits)?;
     }
     Ok(generated)
 }
@@ -76,6 +106,7 @@ mod tests {
     struct StubModel {
         logits_per_position: Vec<Vec<f32>>,
         positions_seen: Vec<usize>,
+        next_position: Option<usize>,
     }
 
     impl Model for StubModel {
@@ -88,11 +119,16 @@ mod tests {
         }
 
         fn logits(&mut self, ids: &[usize]) -> Result<Vec<f32>> {
+            self.next_position = Some(ids.len());
             Ok(self.logits_per_position[ids.len() - 1].clone())
         }
 
-        fn step(&mut self, _token: usize, position: usize) -> Result<Vec<f32>> {
+        fn step(&mut self, _token: usize) -> Result<Vec<f32>> {
+            let position = self
+                .next_position
+                .context("step requires a prior logits call")?;
             self.positions_seen.push(position);
+            self.next_position = Some(position + 1);
             Ok(self.logits_per_position[position].clone())
         }
     }
@@ -101,6 +137,7 @@ mod tests {
         StubModel {
             logits_per_position: vec![logits; 8],
             positions_seen: Vec::new(),
+            next_position: None,
         }
     }
 
@@ -108,7 +145,7 @@ mod tests {
     fn generate_advances_positions_after_the_prompt() {
         let mut model = stub(vec![0.0, 0.9, 0.1]);
         let tokens = parse_tokens(r#"{"count": 3}"#).unwrap();
-        let generated = generate(&mut model, &[0, 1], &tokens, &[0.0; 3]).unwrap();
+        let generated = generate(&mut model, &[0, 1], &tokens, &[]).unwrap();
         assert_eq!(generated, vec![1, 1, 1]);
         assert_eq!(model.positions_seen, vec![2, 3]);
     }
@@ -119,6 +156,44 @@ mod tests {
         let tokens = parse_tokens(r#"{"count": 2, "temperature": 1.0, "top_p": 1.0}"#).unwrap();
         let generated = generate(&mut model, &[0], &tokens, &[0.1, 0.4]).unwrap();
         assert_eq!(generated, vec![0, 1]);
+    }
+
+    #[test]
+    fn generate_rejects_short_randoms_for_sampling() {
+        let mut model = stub(vec![0.0, 0.0, 0.0]);
+        let tokens = parse_tokens(r#"{"count": 2, "temperature": 1.0, "top_p": 1.0}"#).unwrap();
+        let error = generate(&mut model, &[0], &tokens, &[0.5])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("missing random number 2 for sampling"),
+            "{error}"
+        );
+        assert!(model.positions_seen.is_empty());
+    }
+
+    #[test]
+    fn generate_rejects_overflowing_counts() {
+        let mut model = stub(vec![0.0, 0.0, 0.0]);
+        let tokens = Tokens {
+            count: usize::MAX,
+            temperature: None,
+            top_p: 1.0,
+        };
+        let error = generate(&mut model, &[0, 1], &tokens, &[])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("generation request is too large"), "{error}");
+        assert!(model.positions_seen.is_empty());
+    }
+
+    #[test]
+    fn generate_zero_tokens_returns_empty_without_running() {
+        let mut model = stub(vec![0.0, 0.0, 0.0]);
+        let tokens = parse_tokens(r#"{"count": 0}"#).unwrap();
+        let generated = generate(&mut model, &[0, 1], &tokens, &[]).unwrap();
+        assert!(generated.is_empty());
+        assert!(model.positions_seen.is_empty());
     }
 
     #[test]

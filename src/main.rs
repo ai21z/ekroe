@@ -14,8 +14,8 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use crate::config::{Gpt2Config, ModelConfig, read_config};
 use crate::gpt2::{LayerCache, attention, block_layer, embedding_rows};
-use crate::model::{generate as generate_tokens, load_model};
-use crate::sampling::{read_randoms, read_tokens};
+use crate::model::{generate as generate_tokens, load_model, validate_generation};
+use crate::sampling::{ensure_finite_logits, read_randoms, read_tokens};
 use crate::tensors::{inspect, load_tensors, tensor};
 
 fn read_ids(path: &str) -> Result<Vec<usize>> {
@@ -53,6 +53,12 @@ fn embed(model: &str, ids_path: &str) -> Result<String> {
 fn attn(model: &str, config_path: &str, layer: &str, input_path: &str) -> Result<String> {
     let layer = parse_layer(layer)?;
     let config = read_gpt2_config(config_path)?;
+    if layer >= config.n_layer {
+        bail!(
+            "layer {layer} is out of range for n_layer {}",
+            config.n_layer
+        );
+    }
     let tensors = load_tensors(model)?;
     let prefix = format!("h.{layer}.attn");
     let c_attn_weight = tensor(&tensors, &format!("{prefix}.c_attn.weight"))?;
@@ -76,6 +82,12 @@ fn attn(model: &str, config_path: &str, layer: &str, input_path: &str) -> Result
 fn block(model: &str, config_path: &str, layer: &str, input_path: &str) -> Result<String> {
     let layer = parse_layer(layer)?;
     let config = read_gpt2_config(config_path)?;
+    if layer >= config.n_layer {
+        bail!(
+            "layer {layer} is out of range for n_layer {}",
+            config.n_layer
+        );
+    }
     let tensors = load_tensors(model)?;
     let rows = read_rows(input_path)?;
     let mut cache = LayerCache::new(config.n_head);
@@ -89,6 +101,7 @@ fn logits(model_path: &str, config_path: &str, ids_path: &str) -> Result<String>
     let mut model = load_model(&config, tensors)?;
     let ids = read_ids(ids_path)?;
     let scores = model.logits(&ids)?;
+    ensure_finite_logits(&scores)?;
     serde_json::to_string(&scores).context("serializing logits to JSON")
 }
 
@@ -103,9 +116,10 @@ fn generate(
     let mut model = load_model(&config, tensors)?;
     let ids = read_ids(ids_path)?;
     let tokens = read_tokens(tokens_path)?;
+    validate_generation(model.as_ref(), &ids, &tokens)?;
     let randoms = match tokens.temperature {
         Some(_) => read_randoms(tokens.count)?,
-        None => vec![0.0; tokens.count],
+        None => Vec::new(),
     };
     let generated = generate_tokens(model.as_mut(), &ids, &tokens, &randoms)?;
     serde_json::to_string(&generated).context("serializing generated ids to JSON")
