@@ -14,11 +14,17 @@ pub struct LayerCache {
 }
 
 impl LayerCache {
-    pub fn new(n_head: usize) -> Self {
-        Self {
-            keys: vec![Vec::new(); n_head],
-            values: vec![Vec::new(); n_head],
-        }
+    pub fn new(n_head: usize) -> Result<Self> {
+        let mut keys = Vec::new();
+        keys.try_reserve_exact(n_head)
+            .with_context(|| format!("cannot allocate KV cache for {n_head} heads"))?;
+        keys.resize_with(n_head, Vec::new);
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(n_head)
+            .with_context(|| format!("cannot allocate KV cache for {n_head} heads"))?;
+        values.resize_with(n_head, Vec::new);
+        Ok(Self { keys, values })
     }
 }
 
@@ -120,21 +126,25 @@ fn mlp(
         .collect()
 }
 
-fn residual_add(rows: &[Vec<f32>], delta: Vec<Vec<f32>>) -> Vec<Vec<f32>> {
-    assert_eq!(
-        rows.len(),
-        delta.len(),
-        "residual rows must match delta rows"
-    );
+fn residual_add(rows: &[Vec<f32>], delta: Vec<Vec<f32>>) -> Result<Vec<Vec<f32>>> {
+    if rows.len() != delta.len() {
+        bail!(
+            "residual addition expects {} rows, got {}",
+            rows.len(),
+            delta.len()
+        );
+    }
     rows.iter()
         .zip(delta)
         .map(|(row, out)| {
-            assert_eq!(
-                row.len(),
-                out.len(),
-                "residual row width must match delta width"
-            );
-            row.iter().zip(out).map(|(a, b)| a + b).collect()
+            if row.len() != out.len() {
+                bail!(
+                    "residual row width mismatch: {} and {}",
+                    row.len(),
+                    out.len()
+                );
+            }
+            Ok(row.iter().zip(out).map(|(a, b)| a + b).collect())
         })
         .collect()
 }
@@ -174,7 +184,7 @@ pub fn block_layer(
         config,
         cache,
     )?;
-    let hidden = residual_add(rows, attended);
+    let hidden = residual_add(rows, attended)?;
     let normalized_2 = hidden
         .iter()
         .map(|row| layer_norm(row, ln2_weight, ln2_bias))
@@ -186,7 +196,7 @@ pub fn block_layer(
         mlp_proj_weight,
         mlp_proj_bias,
     )?;
-    Ok(residual_add(&hidden, projected))
+    residual_add(&hidden, projected)
 }
 
 fn block_row(
@@ -275,6 +285,89 @@ pub fn check_config_matches(config: &Gpt2Config, wte: &Tensor, wpe: &Tensor) -> 
     Ok(())
 }
 
+pub fn validate_attention_layer(
+    config: &Gpt2Config,
+    tensors: &HashMap<String, Tensor>,
+    layer: usize,
+) -> Result<()> {
+    if config.n_embd == 0 || config.n_head == 0 || !config.n_embd.is_multiple_of(config.n_head) {
+        bail!(
+            "n_embd {} must be a positive multiple of n_head {}",
+            config.n_embd,
+            config.n_head
+        );
+    }
+    let qkv_width = config
+        .n_embd
+        .checked_mul(3)
+        .context("n_embd is too large")?;
+    let attn = format!("h.{layer}.attn");
+    expect_shape(
+        tensors,
+        &format!("{attn}.c_attn.weight"),
+        &[config.n_embd, qkv_width],
+    )?;
+    expect_shape(tensors, &format!("{attn}.c_attn.bias"), &[qkv_width])?;
+    expect_shape(
+        tensors,
+        &format!("{attn}.c_proj.weight"),
+        &[config.n_embd, config.n_embd],
+    )?;
+    expect_shape(tensors, &format!("{attn}.c_proj.bias"), &[config.n_embd])?;
+    Ok(())
+}
+
+pub fn validate_block_layer(
+    config: &Gpt2Config,
+    tensors: &HashMap<String, Tensor>,
+    layer: usize,
+) -> Result<()> {
+    if config.n_embd == 0 || config.n_head == 0 || !config.n_embd.is_multiple_of(config.n_head) {
+        bail!(
+            "n_embd {} must be a positive multiple of n_head {}",
+            config.n_embd,
+            config.n_head
+        );
+    }
+    config
+        .n_embd
+        .checked_mul(3)
+        .context("n_embd is too large")?;
+    let prefix = format!("h.{layer}");
+    let mlp = format!("{prefix}.mlp");
+    expect_shape(tensors, &format!("{prefix}.ln_1.weight"), &[config.n_embd])?;
+    expect_shape(tensors, &format!("{prefix}.ln_1.bias"), &[config.n_embd])?;
+    validate_attention_layer(config, tensors, layer)?;
+    expect_shape(tensors, &format!("{prefix}.ln_2.weight"), &[config.n_embd])?;
+    expect_shape(tensors, &format!("{prefix}.ln_2.bias"), &[config.n_embd])?;
+    let fc_weight = tensor(tensors, &format!("{mlp}.c_fc.weight"))?;
+    let [fc_rows, fc_cols] = fc_weight.shape.as_slice() else {
+        bail!("{mlp}.c_fc.weight must have shape [in, out]");
+    };
+    let fc_rows =
+        usize::try_from(*fc_rows).context("c_fc.weight row count does not fit in usize")?;
+    if fc_rows != config.n_embd {
+        bail!(
+            "{mlp}.c_fc.weight has shape {:?} but expected first dimension {}",
+            fc_weight.shape,
+            config.n_embd
+        );
+    }
+    let inner =
+        usize::try_from(*fc_cols).context("c_fc.weight output width does not fit in usize")?;
+    if inner == 0 {
+        bail!("{mlp}.c_fc.weight must have a positive output width");
+    }
+    expect_shape(tensors, &format!("{mlp}.c_fc.bias"), &[inner])?;
+    expect_shape(
+        tensors,
+        &format!("{mlp}.c_proj.weight"),
+        &[inner, config.n_embd],
+    )?;
+    expect_shape(tensors, &format!("{mlp}.c_proj.bias"), &[config.n_embd])?;
+    Ok(())
+}
+
 pub struct Gpt2Model {
     config: Gpt2Config,
     tensors: HashMap<String, Tensor>,
@@ -296,7 +389,7 @@ impl Gpt2Model {
                 config.n_head
             );
         }
-        let qkv_width = config
+        config
             .n_embd
             .checked_mul(3)
             .context("n_embd is too large")?;
@@ -310,50 +403,7 @@ impl Gpt2Model {
         expect_shape(&tensors, "ln_f.weight", &[config.n_embd])?;
         expect_shape(&tensors, "ln_f.bias", &[config.n_embd])?;
         for layer in 0..config.n_layer {
-            let prefix = format!("h.{layer}");
-            let attn = format!("{prefix}.attn");
-            let mlp = format!("{prefix}.mlp");
-            expect_shape(&tensors, &format!("{prefix}.ln_1.weight"), &[config.n_embd])?;
-            expect_shape(&tensors, &format!("{prefix}.ln_1.bias"), &[config.n_embd])?;
-            expect_shape(
-                &tensors,
-                &format!("{attn}.c_attn.weight"),
-                &[config.n_embd, qkv_width],
-            )?;
-            expect_shape(&tensors, &format!("{attn}.c_attn.bias"), &[qkv_width])?;
-            expect_shape(
-                &tensors,
-                &format!("{attn}.c_proj.weight"),
-                &[config.n_embd, config.n_embd],
-            )?;
-            expect_shape(&tensors, &format!("{attn}.c_proj.bias"), &[config.n_embd])?;
-            expect_shape(&tensors, &format!("{prefix}.ln_2.weight"), &[config.n_embd])?;
-            expect_shape(&tensors, &format!("{prefix}.ln_2.bias"), &[config.n_embd])?;
-            let fc_weight = tensor(&tensors, &format!("{mlp}.c_fc.weight"))?;
-            let [fc_rows, fc_cols] = fc_weight.shape.as_slice() else {
-                bail!("{mlp}.c_fc.weight must have shape [in, out]");
-            };
-            let fc_rows =
-                usize::try_from(*fc_rows).context("c_fc.weight row count does not fit in usize")?;
-            if fc_rows != config.n_embd {
-                bail!(
-                    "{mlp}.c_fc.weight has shape {:?} but expected first dimension {}",
-                    fc_weight.shape,
-                    config.n_embd
-                );
-            }
-            let inner = usize::try_from(*fc_cols)
-                .context("c_fc.weight output width does not fit in usize")?;
-            if inner == 0 {
-                bail!("{mlp}.c_fc.weight must have a positive output width");
-            }
-            expect_shape(&tensors, &format!("{mlp}.c_fc.bias"), &[inner])?;
-            expect_shape(
-                &tensors,
-                &format!("{mlp}.c_proj.weight"),
-                &[inner, config.n_embd],
-            )?;
-            expect_shape(&tensors, &format!("{mlp}.c_proj.bias"), &[config.n_embd])?;
+            validate_block_layer(&config, &tensors, layer)?;
         }
         Ok(Self {
             config,
@@ -386,7 +436,7 @@ impl Model for Gpt2Model {
         let lnf_bias = tensor(&self.tensors, "ln_f.bias")?;
         self.caches = (0..self.config.n_layer)
             .map(|_| LayerCache::new(self.config.n_head))
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
         let mut rows = embedding_rows(ids, wte, wpe)?;
         for (layer, cache) in self.caches.iter_mut().enumerate() {
             rows = block_layer(&rows, &self.tensors, layer, &self.config, cache)?;
@@ -601,7 +651,7 @@ mod tests {
         let c_proj_weight = tensor(vec![2, 2], vec![0.5, -0.4, 0.3, 0.2]);
         let c_proj_bias = tensor(vec![2], vec![0.1, -0.1]);
         let rows = vec![vec![1.0, 0.0], vec![0.0, 1.0], vec![0.5, 0.5]];
-        let mut full_cache = LayerCache::new(1);
+        let mut full_cache = LayerCache::new(1).unwrap();
         let full = attention(
             &rows,
             &c_attn_weight,
@@ -612,7 +662,7 @@ mod tests {
             &mut full_cache,
         )
         .unwrap();
-        let mut cache = LayerCache::new(1);
+        let mut cache = LayerCache::new(1).unwrap();
         let first = attention(
             &rows[..2],
             &c_attn_weight,
@@ -709,14 +759,17 @@ mod tests {
         tensors.insert(name.to_string(), tensor(shape, fill(len, seed)));
     }
 
-    fn tiny_model() -> Gpt2Model {
-        let config = Gpt2Config {
+    fn tiny_config() -> Gpt2Config {
+        Gpt2Config {
             n_embd: 4,
             n_head: 2,
             n_layer: 2,
             n_positions: Some(8),
             vocab_size: Some(6),
-        };
+        }
+    }
+
+    fn tiny_tensors() -> HashMap<String, Tensor> {
         let mut tensors = HashMap::new();
         add(&mut tensors, "wte.weight", vec![6, 4], 1);
         add(&mut tensors, "wpe.weight", vec![8, 4], 2);
@@ -795,7 +848,11 @@ mod tests {
                 seed + 11,
             );
         }
-        Gpt2Model::new(config, tensors).unwrap()
+        tensors
+    }
+
+    fn tiny_model() -> Gpt2Model {
+        Gpt2Model::new(tiny_config(), tiny_tensors()).unwrap()
     }
 
     fn assert_logits_close(left: &[f32], right: &[f32], tolerance: f32) {
@@ -831,16 +888,16 @@ mod tests {
     #[test]
     fn gpt2_model_prefix_changes_logits() {
         let mut model = tiny_model();
-        let short = model.logits(&[1]).unwrap();
-        let long = model.logits(&[1, 2]).unwrap();
-        let max_diff = short
+        let prefix_a = model.logits(&[1, 2]).unwrap();
+        let prefix_b = model.logits(&[3, 2]).unwrap();
+        let max_diff = prefix_a
             .iter()
-            .zip(&long)
+            .zip(&prefix_b)
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(
-            max_diff > 1e-3,
-            "prefix did not influence logits: {max_diff}"
+            max_diff > 1e-4,
+            "prefix did not influence logits with the same final token: {max_diff}"
         );
     }
 
@@ -920,6 +977,40 @@ mod tests {
             .expect("mismatched MLP projection should fail")
             .to_string();
         assert!(error.contains("h.0.mlp.c_proj.weight has shape"), "{error}");
+    }
+
+    #[test]
+    fn attention_validator_rejects_wrong_projection() {
+        let mut tensors = tiny_tensors();
+        tensors.insert(
+            "h.0.attn.c_proj.weight".to_string(),
+            tensor(vec![4, 5], vec![0.0; 20]),
+        );
+        let error = validate_attention_layer(&tiny_config(), &tensors, 0)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("h.0.attn.c_proj.weight has shape"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn block_validator_rejects_wrong_mlp_projection() {
+        let mut tensors = tiny_tensors();
+        tensors.insert(
+            "h.0.mlp.c_proj.weight".to_string(),
+            tensor(vec![8, 5], vec![0.0; 40]),
+        );
+        let error = validate_block_layer(&tiny_config(), &tensors, 0)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("h.0.mlp.c_proj.weight has shape"), "{error}");
+    }
+
+    #[test]
+    fn layer_cache_rejects_unallocatable_head_counts() {
+        assert!(LayerCache::new(usize::MAX).is_err());
     }
 
     #[test]

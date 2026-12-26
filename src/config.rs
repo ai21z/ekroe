@@ -65,9 +65,7 @@ fn default_rms_norm_eps() -> f32 {
 }
 
 const GPT2_MODEL_TYPES: [&str; 1] = ["gpt2"];
-const LLAMA_MODEL_TYPES: [&str; 7] = [
-    "llama", "qwen", "qwen2", "qwen2_5", "qwen2.5", "qwen3", "mistral",
-];
+const LLAMA_MODEL_TYPES: [&str; 6] = ["llama", "qwen", "qwen2", "qwen2_5", "qwen2.5", "qwen3"];
 const MOE_KEYS: [&str; 7] = [
     "num_experts",
     "num_local_experts",
@@ -81,12 +79,25 @@ const MOE_KEYS: [&str; 7] = [
 pub fn parse_config(text: &str) -> Result<ModelConfig> {
     let value: serde_json::Value =
         serde_json::from_str(text).context("config.json is not valid JSON")?;
-    let model_type = value
-        .get("model_type")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_ascii_lowercase);
+    let model_type = match value.get("model_type") {
+        None => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .with_context(|| format!("config.json: model_type must be a string, got {value}"))?
+                .to_ascii_lowercase(),
+        ),
+    };
     if let Some(model_type) = &model_type {
+        if model_type == "mistral" {
+            bail!(
+                "config.json: model_type \"mistral\" requires sliding-window attention, which is not supported"
+            );
+        }
         reject_moe(&value, Some(model_type))?;
+        if model_type != "gpt2" {
+            reject_sliding_window(&value)?;
+        }
         if GPT2_MODEL_TYPES.contains(&model_type.as_str()) {
             let config: Gpt2Config = serde_json::from_value(value).context(
                 "config.json is not a valid GPT-2 config (needs n_embd, n_head, n_layer)",
@@ -101,10 +112,11 @@ pub fn parse_config(text: &str) -> Result<ModelConfig> {
             return Ok(ModelConfig::Llama(resolve_llama(raw)?));
         }
         bail!(
-            "config.json: unsupported model_type {model_type:?}; supported model types: gpt2, llama, qwen2, qwen3, mistral"
+            "config.json: unsupported model_type {model_type:?}; supported model types: gpt2, llama, qwen2, qwen3"
         );
     }
     reject_moe(&value, None)?;
+    reject_sliding_window(&value)?;
     if value.get("n_embd").is_some() {
         let config: Gpt2Config = serde_json::from_value(value)
             .context("config.json is not a valid GPT-2 config (needs n_embd, n_head, n_layer)")?;
@@ -147,6 +159,36 @@ fn reject_moe(value: &serde_json::Value, model_type: Option<&str>) -> Result<()>
     Ok(())
 }
 
+fn reject_sliding_window(value: &serde_json::Value) -> Result<()> {
+    let Some(object) = value.as_object() else {
+        return Ok(());
+    };
+    let explicit_switch = match object.get("use_sliding_window") {
+        None => None,
+        Some(value) if value.is_null() => None,
+        Some(value) => Some(value.as_bool().with_context(|| {
+            format!("config.json: use_sliding_window must be a boolean, got {value}")
+        })?),
+    };
+    if explicit_switch == Some(true) {
+        bail!("config.json: sliding-window attention is not supported");
+    }
+    if explicit_switch.is_none()
+        && let Some(window) = object.get("sliding_window")
+        && !window.is_null()
+    {
+        let window = window.as_u64().with_context(|| {
+            format!("config.json: sliding_window must be a number, got {window}")
+        })?;
+        if window > 0 {
+            bail!(
+                "config.json: sliding-window attention is not supported (sliding_window is {window})"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn validate_gpt2(config: &Gpt2Config) -> Result<()> {
     if config.n_embd == 0 {
         bail!("n_embd must be greater than 0");
@@ -158,6 +200,10 @@ fn validate_gpt2(config: &Gpt2Config) -> Result<()> {
             config.n_head
         );
     }
+    config
+        .n_embd
+        .checked_mul(3)
+        .context("n_embd is too large")?;
     Ok(())
 }
 
@@ -223,14 +269,42 @@ fn resolve_llama(raw: RawLlamaConfig) -> Result<LlamaConfig> {
 }
 
 fn resolve_rope_theta(raw: &RawLlamaConfig) -> Result<f32> {
-    let mut theta = raw.rope_theta;
+    let mut theta = None;
+    if let Some(top) = raw.rope_theta {
+        if !top.is_finite() || top <= 0.0 {
+            bail!("config.json: rope_theta must be a positive number, got {top}");
+        }
+        theta = Some(top);
+    }
     resolve_rope_object(raw.rope_parameters.as_ref(), "rope_parameters", &mut theta)?;
     resolve_rope_object(raw.rope_scaling.as_ref(), "rope_scaling", &mut theta)?;
-    let theta = theta.unwrap_or(10_000.0);
-    if !theta.is_finite() || theta <= 0.0 {
-        bail!("config.json: rope_theta must be a positive number, got {theta}");
+    Ok(theta.unwrap_or(10_000.0))
+}
+
+fn parse_rope_theta_field(value: &serde_json::Value, field: &str) -> Result<f32> {
+    let parsed = value
+        .as_f64()
+        .with_context(|| format!("config.json: {field}.rope_theta must be a number"))?;
+    let parsed = parsed as f32;
+    if !parsed.is_finite() || parsed <= 0.0 {
+        bail!("config.json: {field}.rope_theta must be a positive number, got {parsed}");
     }
-    Ok(theta)
+    Ok(parsed)
+}
+
+fn set_rope_theta(theta: &mut Option<f32>, value: f32, field: &str) -> Result<()> {
+    match *theta {
+        Some(existing) if existing != value => {
+            bail!(
+                "config.json: conflicting rope_theta values ({existing} and {value} from {field})"
+            )
+        }
+        Some(_) => Ok(()),
+        None => {
+            *theta = Some(value);
+            Ok(())
+        }
+    }
 }
 
 fn resolve_rope_object(
@@ -247,28 +321,33 @@ fn resolve_rope_object(
     let object = value
         .as_object()
         .with_context(|| format!("config.json: {field} must be an object"))?;
-    if object.is_empty() {
-        return Ok(());
+    let mut rope_types = Vec::new();
+    for key in ["rope_type", "type"] {
+        if let Some(value) = object.get(key) {
+            let rope_type = value
+                .as_str()
+                .with_context(|| format!("config.json: {field}.{key} must be a string"))?;
+            rope_types.push(rope_type);
+        }
     }
-    if let Some(rope_type) = object.get("rope_type").or_else(|| object.get("type")) {
-        let rope_type = rope_type
-            .as_str()
-            .with_context(|| format!("config.json: {field}.rope_type must be a string"))?;
-        if rope_type != "default" {
+    if let Some(first) = rope_types.first() {
+        if rope_types.iter().any(|rope_type| rope_type != first) {
+            bail!("config.json: conflicting RoPE type aliases in {field}");
+        }
+        if *first != "default" {
             bail!(
-                "config.json: RoPE variant {rope_type:?} in {field} is not supported; only default RoPE is implemented"
+                "config.json: RoPE variant {first:?} in {field} is not supported; only default RoPE is implemented"
             );
         }
-    } else if object.keys().any(|key| key != "rope_theta") {
-        bail!("config.json: unsupported RoPE settings in {field}");
     }
-    if theta.is_none()
-        && let Some(value) = object.get("rope_theta")
-    {
-        let value = value
-            .as_f64()
-            .with_context(|| format!("config.json: {field}.rope_theta must be a number"))?;
-        *theta = Some(value as f32);
+    for key in object.keys() {
+        if !matches!(key.as_str(), "rope_type" | "type" | "rope_theta") {
+            bail!("config.json: unsupported RoPE setting {key:?} in {field}");
+        }
+    }
+    if let Some(value) = object.get("rope_theta") {
+        let parsed = parse_rope_theta_field(value, field)?;
+        set_rope_theta(theta, parsed, field)?;
     }
     Ok(())
 }
@@ -480,5 +559,95 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn parse_config_rejects_unsupported_rope_settings_with_default_type() {
+        let text = r#"{"hidden_size": 8, "num_attention_heads": 4, "num_hidden_layers": 1, "intermediate_size": 4, "rope_parameters": {"rope_type": "default", "partial_rotary_factor": 0.5}}"#;
+        let error = parse_config(text).unwrap_err().to_string();
+        assert!(
+            error.contains("unsupported RoPE setting \"partial_rotary_factor\""),
+            "{error}"
+        );
+        let text = r#"{"hidden_size": 8, "num_attention_heads": 4, "num_hidden_layers": 1, "intermediate_size": 4, "rope_parameters": {"rope_type": "default", "type": "linear", "factor": 8}}"#;
+        let error = parse_config(text).unwrap_err().to_string();
+        assert!(error.contains("conflicting RoPE type aliases"), "{error}");
+    }
+
+    #[test]
+    fn parse_config_rejects_conflicting_or_malformed_nested_rope_theta() {
+        let text = r#"{"hidden_size": 8, "num_attention_heads": 4, "num_hidden_layers": 1, "intermediate_size": 4, "rope_theta": 10000, "rope_parameters": {"rope_type": "default", "rope_theta": 64}}"#;
+        let error = parse_config(text).unwrap_err().to_string();
+        assert!(error.contains("conflicting rope_theta values"), "{error}");
+        let text = r#"{"hidden_size": 8, "num_attention_heads": 4, "num_hidden_layers": 1, "intermediate_size": 4, "rope_theta": 10000, "rope_parameters": {"rope_type": "default", "rope_theta": "bad"}}"#;
+        let error = parse_config(text).unwrap_err().to_string();
+        assert!(
+            error.contains("rope_parameters.rope_theta must be a number"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn parse_config_rejects_mistral_and_sliding_window_configs() {
+        let error = parse_config(
+            r#"{"model_type": "mistral", "hidden_size": 8, "num_attention_heads": 4, "num_hidden_layers": 1, "intermediate_size": 4}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("mistral") && error.contains("sliding-window attention"),
+            "{error}"
+        );
+        let error = parse_config(
+            r#"{"model_type": "llama", "hidden_size": 8, "num_attention_heads": 4, "num_hidden_layers": 1, "intermediate_size": 4, "sliding_window": 1}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("sliding-window attention is not supported"),
+            "{error}"
+        );
+        let error = parse_config(
+            r#"{"model_type": "qwen2", "hidden_size": 8, "num_attention_heads": 4, "num_hidden_layers": 1, "intermediate_size": 4, "use_sliding_window": true, "sliding_window": 4096}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("sliding-window attention is not supported"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn parse_config_allows_inactive_sliding_window_metadata() {
+        let ModelConfig::Llama(config) = parse_config(
+            r#"{"model_type": "qwen2", "hidden_size": 8, "num_attention_heads": 4, "num_hidden_layers": 1, "intermediate_size": 4, "use_sliding_window": false, "sliding_window": 32768}"#,
+        )
+        .unwrap()
+        else {
+            panic!("expected a Llama config");
+        };
+        assert_eq!(config.hidden_size, 8);
+    }
+
+    #[test]
+    fn parse_config_rejects_non_string_model_type() {
+        let error = parse_config(
+            r#"{"model_type": 42, "hidden_size": 8, "num_attention_heads": 4, "num_hidden_layers": 1, "intermediate_size": 4}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("model_type must be a string"), "{error}");
+    }
+
+    #[test]
+    fn parse_config_rejects_overflowing_gpt2_embedding_width() {
+        let text = format!(
+            r#"{{"n_embd": {}, "n_head": {}, "n_layer": 1}}"#,
+            usize::MAX,
+            usize::MAX
+        );
+        let error = parse_config(&text).unwrap_err().to_string();
+        assert!(error.contains("n_embd is too large"), "{error}");
     }
 }

@@ -155,8 +155,9 @@ src/
 - The Llama/Qwen output head follows tensor presence (`lm_head.weight`, or tied
   `model.embed_tokens.weight` when absent). Explicit `tie_word_embeddings: false`
   requires `lm_head.weight`; explicit `true` uses the embeddings. Only default
-  RoPE is implemented: `rope_parameters.rope_theta` is honored and non-default
-  RoPE scaling variants are rejected.
+  RoPE is implemented: `rope_parameters.rope_theta` is honored, while
+  non-default RoPE variants, unknown RoPE settings, conflicting type aliases,
+  and conflicting `rope_theta` declarations are rejected.
 - `Model::logits` starts a new sequence (resetting caches); `Model::step` may
   only follow it and derives the position from internal cache state.
 - The prompt runs through the blocks once, then each generated token runs a
@@ -172,8 +173,9 @@ src/
   `F16`/`BF16` checkpoints are expanded to `f32` on load and can transiently
   use roughly three times their payload size.
 - safetensors headers are validated before any tensor is decoded: duplicate
-  names, overlapping ranges, gaps, trailing bytes, and shape/length mismatches
-  are rejected.
+  names, duplicate descriptor fields, non-string or duplicate metadata,
+  overlapping ranges, gaps, trailing bytes, and shape/length mismatches are
+  rejected.
 - The dot product accumulates eight lanes so the compiler vectorizes it;
   decoding stays single-threaded because the matvecs are memory-bandwidth
   bound (threading the vocabulary projection measured no gain).
@@ -181,22 +183,25 @@ src/
 
 ## Tests
 
-`cargo test` runs 121 unit tests across the modules — safetensors parsing
-(dtypes, alignment, duplicate keys, range coverage, shape and bounds handling),
-math kernels, sampling (including large uniform vocabularies), config
-detection/validation for both families, GPT-2 and Llama/Qwen forward passes
-(including step-by-step vs full-sequence KV-cache equivalence and state
-contracts), and the shared generation loop — plus 15 CLI integration tests in
-`tests/cli.rs` that run the binary against `sample/` and `sample/llama/`. The
-Llama/Qwen forward pass and the `sample/llama/` logits were checked against an
-independent float64 NumPy implementation (max abs diff ~2e-7).
+`cargo test` runs 135 unit tests across the modules — safetensors parsing
+(dtypes, alignment, duplicate keys/fields, metadata, range coverage, shape and
+bounds handling), math kernels, sampling (including large uniform
+vocabularies), config detection/validation for both families, GPT-2 and
+Llama/Qwen forward passes (including step-by-step vs full-sequence KV-cache
+equivalence and state contracts), and the shared generation loop — plus 16 CLI
+integration tests in `tests/cli.rs` that run the binary against `sample/` and
+`sample/llama/`. The Llama/Qwen forward pass and the `sample/llama/` logits
+were checked against an independent float64 NumPy implementation (max abs diff
+~2e-7).
 
 ## Scope and limits
 
 - Supports GPT-2 and dense Llama/Qwen-family decoders that follow the Hugging
-  Face layout above. Mixture-of-experts checkpoints, unsupported `model_type`
-  values, non-default RoPE variants/scaling, and contradictory
-  `tie_word_embeddings` settings are rejected with explicit errors.
+  Face layout above. Mixture-of-experts checkpoints, Mistral and sliding-window
+  configurations, unsupported `model_type` values, and non-default RoPE
+  variants or settings are rejected with explicit errors. Explicit
+  `tie_word_embeddings: true` overrides a separate head and uses the
+  embeddings; `tie_word_embeddings: false` requires `lm_head.weight`.
 - Token IDs in, token IDs out: there is no tokenizer, so prompts and outputs are
   JSON arrays of integer token IDs.
 - `F32`, `I32`, `F16`, and `BF16` safetensors dtypes; no quantized weights.

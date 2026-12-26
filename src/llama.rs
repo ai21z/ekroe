@@ -662,16 +662,16 @@ mod tests {
     #[test]
     fn llama_model_prefix_changes_logits() {
         let mut model = tiny_llama(false);
-        let short = model.logits(&[1]).unwrap();
-        let long = model.logits(&[1, 2]).unwrap();
-        let max_diff = short
+        let prefix_a = model.logits(&[1, 2]).unwrap();
+        let prefix_b = model.logits(&[3, 2]).unwrap();
+        let max_diff = prefix_a
             .iter()
-            .zip(&long)
+            .zip(&prefix_b)
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(
-            max_diff > 1e-3,
-            "prefix did not influence logits: {max_diff}"
+            max_diff > 1e-4,
+            "prefix did not influence logits with the same final token: {max_diff}"
         );
     }
 

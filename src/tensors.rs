@@ -57,9 +57,52 @@ pub fn load_tensors(path: &str) -> Result<HashMap<String, Tensor>> {
     parse_tensors(file).with_context(|| format!("parsing {path}"))
 }
 
-struct HeaderEntries(Vec<(String, serde_json::Value)>);
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTensorDescriptor {
+    dtype: String,
+    shape: Vec<serde_json::Value>,
+    data_offsets: Vec<serde_json::Value>,
+}
 
-impl<'de> serde::Deserialize<'de> for HeaderEntries {
+struct Metadata;
+
+impl<'de> Deserialize<'de> for Metadata {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct MetadataVisitor;
+
+        impl<'de> Visitor<'de> for MetadataVisitor {
+            type Value = Metadata;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("a string-to-string metadata object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Metadata, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut seen = HashSet::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen.insert(key.clone()) {
+                        return Err(de::Error::custom(format!("duplicate metadata key {key:?}")));
+                    }
+                    let _: String = map.next_value()?;
+                }
+                Ok(Metadata)
+            }
+        }
+
+        deserializer.deserialize_map(MetadataVisitor)
+    }
+}
+
+struct Header(Vec<(String, RawTensorDescriptor)>);
+
+impl<'de> Deserialize<'de> for Header {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
@@ -67,13 +110,13 @@ impl<'de> serde::Deserialize<'de> for HeaderEntries {
         struct HeaderVisitor;
 
         impl<'de> Visitor<'de> for HeaderVisitor {
-            type Value = HeaderEntries;
+            type Value = Header;
 
             fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
                 formatter.write_str("a safetensors header object")
             }
 
-            fn visit_map<A>(self, mut map: A) -> std::result::Result<HeaderEntries, A::Error>
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Header, A::Error>
             where
                 A: MapAccess<'de>,
             {
@@ -83,10 +126,18 @@ impl<'de> serde::Deserialize<'de> for HeaderEntries {
                     if !seen.insert(key.clone()) {
                         return Err(de::Error::custom(format!("duplicate tensor name {key:?}")));
                     }
-                    let value: serde_json::Value = map.next_value()?;
-                    entries.push((key, value));
+                    if key == "__metadata__" {
+                        let _: Metadata = map
+                            .next_value()
+                            .map_err(|error| de::Error::custom(format!("__metadata__: {error}")))?;
+                    } else {
+                        let value: RawTensorDescriptor = map
+                            .next_value()
+                            .map_err(|error| de::Error::custom(format!("tensor {key}: {error}")))?;
+                        entries.push((key, value));
+                    }
                 }
-                Ok(HeaderEntries(entries))
+                Ok(Header(entries))
             }
         }
 
@@ -113,7 +164,7 @@ pub fn parse_tensors(file: Arc<Vec<u8>>) -> Result<HashMap<String, Tensor>> {
         .split_at_checked(header_len)
         .context("file shorter than the declared header")?;
     let mut deserializer = serde_json::Deserializer::from_slice(header_bytes);
-    let HeaderEntries(entries) = HeaderEntries::deserialize(&mut deserializer)
+    let Header(entries) = Header::deserialize(&mut deserializer)
         .map_err(|error| anyhow!("header is not valid JSON: {error}"))?;
     deserializer
         .end()
@@ -122,26 +173,16 @@ pub fn parse_tensors(file: Arc<Vec<u8>>) -> Result<HashMap<String, Tensor>> {
 
     let mut descriptors = Vec::new();
     for (name, info) in &entries {
-        if name == "__metadata__" {
-            continue;
-        }
-        let dtype = info["dtype"]
-            .as_str()
-            .with_context(|| format!("tensor {name}: invalid dtype"))?
-            .to_string();
-        let shape = info["shape"]
-            .as_array()
-            .with_context(|| format!("tensor {name}: invalid shape"))?
+        let dtype = info.dtype.clone();
+        let shape = info
+            .shape
             .iter()
             .map(|dim| {
                 dim.as_u64()
                     .with_context(|| format!("tensor {name}: shape dimension is not an integer"))
             })
             .collect::<Result<Vec<u64>>>()?;
-        let offsets = info["data_offsets"]
-            .as_array()
-            .with_context(|| format!("tensor {name}: invalid data_offsets"))?;
-        let [start, end] = match offsets.as_slice() {
+        let [start, end] = match info.data_offsets.as_slice() {
             [start, end] => [
                 usize::try_from(
                     start
@@ -489,7 +530,11 @@ mod tests {
         let bytes = safetensors_bytes_with_alignment(&header, &data, true);
         let tensors = parse_tensors(Arc::new(bytes)).unwrap();
         let weights = tensors.get("weights").unwrap();
-        assert!(matches!(weights.storage, Storage::Shared { .. }));
+        if cfg!(target_endian = "little") {
+            assert!(matches!(weights.storage, Storage::Shared { .. }));
+        } else {
+            assert!(matches!(weights.storage, Storage::Owned(_)));
+        }
         assert_eq!(row(weights, 0).unwrap(), &[1.5, -2.5]);
     }
 
@@ -705,6 +750,69 @@ mod tests {
             .to_string();
         assert!(
             error.contains("tensor bad_offset: invalid start offset"),
+            "{error}"
+        );
+    }
+
+    fn raw_safetensors(header: &str, data: &[u8]) -> Vec<u8> {
+        let header_bytes = header.as_bytes();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(header_bytes);
+        bytes.extend_from_slice(data);
+        bytes
+    }
+
+    #[test]
+    fn parse_tensors_rejects_duplicate_descriptor_fields() {
+        let header =
+            r#"{"w": {"dtype": "F32", "dtype": "I32", "shape": [1], "data_offsets": [0, 4]}}"#;
+        let mut data = Vec::new();
+        data.extend_from_slice(&1.0f32.to_le_bytes());
+        let error = parse_tensors(Arc::new(raw_safetensors(header, &data))).unwrap_err();
+        let error = format!("{error:#}");
+        assert!(
+            error.contains("tensor w: duplicate field `dtype`"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn parse_tensors_rejects_unknown_descriptor_fields() {
+        let header = r#"{"w": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4], "extra": 1}}"#;
+        let error = parse_tensors(Arc::new(raw_safetensors(header, &[0u8; 4]))).unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("tensor w: unknown field `extra`"), "{error}");
+    }
+
+    #[test]
+    fn parse_tensors_accepts_string_metadata() {
+        let header = serde_json::json!({
+            "__metadata__": {"format": "pt"},
+            "w": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]},
+        });
+        let tensors = parse_tensors(Arc::new(safetensors_bytes(header, &[0u8; 4]))).unwrap();
+        assert!(tensors.contains_key("w"));
+    }
+
+    #[test]
+    fn parse_tensors_rejects_non_string_metadata() {
+        let header = serde_json::json!({
+            "__metadata__": {"format": 1},
+            "w": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]},
+        });
+        let error = parse_tensors(Arc::new(safetensors_bytes(header, &[0u8; 4]))).unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("__metadata__"), "{error}");
+    }
+
+    #[test]
+    fn parse_tensors_rejects_duplicate_metadata_keys() {
+        let header = r#"{"__metadata__": {"format": "pt", "format": "np"}, "w": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}}"#;
+        let error = parse_tensors(Arc::new(raw_safetensors(header, &[0u8; 4]))).unwrap_err();
+        let error = format!("{error:#}");
+        assert!(
+            error.contains("duplicate metadata key \"format\""),
             "{error}"
         );
     }

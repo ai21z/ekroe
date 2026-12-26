@@ -189,21 +189,22 @@ fn rejects_position_overflow_before_reading_randoms() {
 #[test]
 fn sampling_reads_randoms_from_stdin() {
     let tokens = temp_file("sample-one", r#"{"count": 1, "temperature": 1.0}"#);
-    let output = run_with_stdin(
-        &[
-            "generate",
-            &sample("llama/model.safetensors"),
-            &sample("llama/config.json"),
-            &sample("llama/ids.json"),
-            &tokens,
-        ],
-        "0.0\n",
-    );
+    for (random, expected) in [("0.0", 8usize), ("0.9", 6), ("0.99999", 0)] {
+        let output = run_with_stdin(
+            &[
+                "generate",
+                &sample("llama/model.safetensors"),
+                &sample("llama/config.json"),
+                &sample("llama/ids.json"),
+                &tokens,
+            ],
+            &format!("{random}\n"),
+        );
+        assert!(output.status.success(), "stderr: {}", stderr(&output));
+        let values: Vec<usize> = serde_json::from_str(&stdout(&output)).expect("generated JSON");
+        assert_eq!(values, vec![expected], "random {random}");
+    }
     let _ = fs::remove_file(&tokens);
-    assert!(output.status.success(), "stderr: {}", stderr(&output));
-    let values: Vec<usize> = serde_json::from_str(&stdout(&output)).expect("generated JSON");
-    assert_eq!(values.len(), 1);
-    assert!(values[0] < 12);
 }
 
 #[test]
@@ -273,6 +274,39 @@ fn rejects_layers_outside_declared_model() {
         "stderr: {}",
         stderr(&output)
     );
+}
+
+#[test]
+fn inspection_commands_reject_oversized_gpt2_configs() {
+    let config = temp_file(
+        "huge-gpt2-config",
+        &format!(
+            r#"{{"n_embd": {}, "n_head": {}, "n_layer": 1}}"#,
+            usize::MAX,
+            usize::MAX
+        ),
+    );
+    for command in ["attn", "block"] {
+        let output = run(&[
+            command,
+            &sample("model.safetensors"),
+            &config,
+            "0",
+            &sample("ids.json"),
+        ]);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{command} stderr: {}",
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).contains("n_embd is too large"),
+            "{command} stderr: {}",
+            stderr(&output)
+        );
+    }
+    let _ = fs::remove_file(&config);
 }
 
 #[test]

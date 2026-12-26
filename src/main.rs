@@ -13,7 +13,10 @@ use std::process;
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::config::{Gpt2Config, ModelConfig, read_config};
-use crate::gpt2::{LayerCache, attention, block_layer, embedding_rows};
+use crate::gpt2::{
+    LayerCache, attention, block_layer, embedding_rows, validate_attention_layer,
+    validate_block_layer,
+};
 use crate::model::{generate as generate_tokens, load_model, validate_generation};
 use crate::sampling::{ensure_finite_logits, read_randoms, read_tokens};
 use crate::tensors::{inspect, load_tensors, tensor};
@@ -60,13 +63,14 @@ fn attn(model: &str, config_path: &str, layer: &str, input_path: &str) -> Result
         );
     }
     let tensors = load_tensors(model)?;
+    validate_attention_layer(&config, &tensors, layer)?;
     let prefix = format!("h.{layer}.attn");
     let c_attn_weight = tensor(&tensors, &format!("{prefix}.c_attn.weight"))?;
     let c_attn_bias = tensor(&tensors, &format!("{prefix}.c_attn.bias"))?;
     let c_proj_weight = tensor(&tensors, &format!("{prefix}.c_proj.weight"))?;
     let c_proj_bias = tensor(&tensors, &format!("{prefix}.c_proj.bias"))?;
     let rows = read_rows(input_path)?;
-    let mut cache = LayerCache::new(config.n_head);
+    let mut cache = LayerCache::new(config.n_head)?;
     let outputs = attention(
         &rows,
         c_attn_weight,
@@ -89,8 +93,9 @@ fn block(model: &str, config_path: &str, layer: &str, input_path: &str) -> Resul
         );
     }
     let tensors = load_tensors(model)?;
+    validate_block_layer(&config, &tensors, layer)?;
     let rows = read_rows(input_path)?;
-    let mut cache = LayerCache::new(config.n_head);
+    let mut cache = LayerCache::new(config.n_head)?;
     let outputs = block_layer(&rows, &tensors, layer, &config, &mut cache)?;
     serde_json::to_string(&outputs).context("serializing block output to JSON")
 }
