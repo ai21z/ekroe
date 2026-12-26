@@ -39,11 +39,8 @@ pub fn attention(
 ) -> Result<Vec<Vec<f32>>> {
     let n_embd = config.n_embd;
     let n_head = config.n_head;
-    if n_embd == 0 || n_head == 0 || !n_embd.is_multiple_of(n_head) {
-        bail!("n_embd {n_embd} must be a positive multiple of n_head {n_head}");
-    }
+    let expected_qkv = config.qkv_width()?;
     let head_size = n_embd / n_head;
-    let expected_qkv = n_embd.checked_mul(3).context("n_embd is too large")?;
     let qkv_width = columns(c_attn_weight)?;
     if qkv_width != expected_qkv {
         bail!("c_attn.weight must have {expected_qkv} columns, found {qkv_width}");
@@ -285,22 +282,12 @@ pub fn check_config_matches(config: &Gpt2Config, wte: &Tensor, wpe: &Tensor) -> 
     Ok(())
 }
 
-pub fn validate_attention_layer(
+fn validate_attention_layer_with_qkv(
     config: &Gpt2Config,
     tensors: &HashMap<String, Tensor>,
     layer: usize,
+    qkv_width: usize,
 ) -> Result<()> {
-    if config.n_embd == 0 || config.n_head == 0 || !config.n_embd.is_multiple_of(config.n_head) {
-        bail!(
-            "n_embd {} must be a positive multiple of n_head {}",
-            config.n_embd,
-            config.n_head
-        );
-    }
-    let qkv_width = config
-        .n_embd
-        .checked_mul(3)
-        .context("n_embd is too large")?;
     let attn = format!("h.{layer}.attn");
     expect_shape(
         tensors,
@@ -317,27 +304,26 @@ pub fn validate_attention_layer(
     Ok(())
 }
 
+pub fn validate_attention_layer(
+    config: &Gpt2Config,
+    tensors: &HashMap<String, Tensor>,
+    layer: usize,
+) -> Result<()> {
+    let qkv_width = config.qkv_width()?;
+    validate_attention_layer_with_qkv(config, tensors, layer, qkv_width)
+}
+
 pub fn validate_block_layer(
     config: &Gpt2Config,
     tensors: &HashMap<String, Tensor>,
     layer: usize,
 ) -> Result<()> {
-    if config.n_embd == 0 || config.n_head == 0 || !config.n_embd.is_multiple_of(config.n_head) {
-        bail!(
-            "n_embd {} must be a positive multiple of n_head {}",
-            config.n_embd,
-            config.n_head
-        );
-    }
-    config
-        .n_embd
-        .checked_mul(3)
-        .context("n_embd is too large")?;
+    let qkv_width = config.qkv_width()?;
     let prefix = format!("h.{layer}");
     let mlp = format!("{prefix}.mlp");
     expect_shape(tensors, &format!("{prefix}.ln_1.weight"), &[config.n_embd])?;
     expect_shape(tensors, &format!("{prefix}.ln_1.bias"), &[config.n_embd])?;
-    validate_attention_layer(config, tensors, layer)?;
+    validate_attention_layer_with_qkv(config, tensors, layer, qkv_width)?;
     expect_shape(tensors, &format!("{prefix}.ln_2.weight"), &[config.n_embd])?;
     expect_shape(tensors, &format!("{prefix}.ln_2.bias"), &[config.n_embd])?;
     let fc_weight = tensor(tensors, &format!("{mlp}.c_fc.weight"))?;
@@ -379,20 +365,7 @@ pub struct Gpt2Model {
 
 impl Gpt2Model {
     pub fn new(config: Gpt2Config, tensors: HashMap<String, Tensor>) -> Result<Self> {
-        if config.n_embd == 0 {
-            bail!("n_embd must be greater than 0");
-        }
-        if config.n_head == 0 || !config.n_embd.is_multiple_of(config.n_head) {
-            bail!(
-                "n_embd {} must be divisible by n_head {}",
-                config.n_embd,
-                config.n_head
-            );
-        }
-        config
-            .n_embd
-            .checked_mul(3)
-            .context("n_embd is too large")?;
+        let _qkv_width = config.qkv_width()?;
         let wte = tensor(&tensors, "wte.weight")?;
         let wpe = tensor(&tensors, "wpe.weight")?;
         check_config_matches(&config, wte, wpe)?;

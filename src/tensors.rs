@@ -57,12 +57,72 @@ pub fn load_tensors(path: &str) -> Result<HashMap<String, Tensor>> {
     parse_tensors(file).with_context(|| format!("parsing {path}"))
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawTensorDescriptor {
     dtype: String,
     shape: Vec<serde_json::Value>,
     data_offsets: Vec<serde_json::Value>,
+}
+
+impl<'de> Deserialize<'de> for RawTensorDescriptor {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct DescriptorVisitor;
+
+        impl<'de> Visitor<'de> for DescriptorVisitor {
+            type Value = RawTensorDescriptor;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("a tensor descriptor object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<RawTensorDescriptor, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut dtype = None;
+                let mut shape = None;
+                let mut data_offsets = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "dtype" => {
+                            if dtype.is_some() {
+                                return Err(de::Error::custom("duplicate field `dtype`"));
+                            }
+                            dtype = Some(map.next_value::<String>()?);
+                        }
+                        "shape" => {
+                            if shape.is_some() {
+                                return Err(de::Error::custom("duplicate field `shape`"));
+                            }
+                            shape = Some(map.next_value::<Vec<serde_json::Value>>()?);
+                        }
+                        "data_offsets" => {
+                            if data_offsets.is_some() {
+                                return Err(de::Error::custom("duplicate field `data_offsets`"));
+                            }
+                            data_offsets = Some(map.next_value::<Vec<serde_json::Value>>()?);
+                        }
+                        other => {
+                            return Err(de::Error::custom(format!("unknown field `{other}`")));
+                        }
+                    }
+                }
+                let dtype = dtype.ok_or_else(|| de::Error::missing_field("dtype"))?;
+                let shape = shape.ok_or_else(|| de::Error::missing_field("shape"))?;
+                let data_offsets =
+                    data_offsets.ok_or_else(|| de::Error::missing_field("data_offsets"))?;
+                Ok(RawTensorDescriptor {
+                    dtype,
+                    shape,
+                    data_offsets,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(DescriptorVisitor)
+    }
 }
 
 struct Metadata;
@@ -773,6 +833,19 @@ mod tests {
         let error = format!("{error:#}");
         assert!(
             error.contains("tensor w: duplicate field `dtype`"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn parse_tensors_rejects_positional_descriptors() {
+        let header = r#"{"w": ["F32", [1], [0, 4]]}"#;
+        let mut data = Vec::new();
+        data.extend_from_slice(&1.0f32.to_le_bytes());
+        let error = parse_tensors(Arc::new(raw_safetensors(header, &data))).unwrap_err();
+        let error = format!("{error:#}");
+        assert!(
+            error.contains("tensor w:") && error.contains("expected a tensor descriptor object"),
             "{error}"
         );
     }

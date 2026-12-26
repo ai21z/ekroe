@@ -13,8 +13,8 @@ for two model families:
   GELU MLP, output head tied to `wte`.
 - **Llama / Qwen-style dense decoders** (Llama, Qwen2, Qwen2.5, Qwen3) —
   RMSNorm, rotary position embeddings (RoPE), grouped-query attention (GQA),
-  SwiGLU MLP, optional q/k/v biases, optional Qwen3 q/k norms, tied or untied
-  `lm_head`.
+  SwiGLU MLP, optional q/k/v/o projection biases, optional Qwen3 q/k norms, tied
+  or untied `lm_head`.
 
 Decoding is greedy argmax or temperature + top-p sampling, with a per-layer KV
 cache for incremental generation.
@@ -26,7 +26,7 @@ cache for incremental generation.
 | Config keys | `n_embd`, `n_head`, `n_layer`, optional `n_positions`, `vocab_size` | `hidden_size`, `num_attention_heads`, `num_key_value_heads`, `num_hidden_layers`, `intermediate_size`, optional `head_dim`, `rms_norm_eps`, `rope_theta`, `rope_parameters`, `tie_word_embeddings`, `max_position_embeddings`, `vocab_size` |
 | Normalization | LayerNorm (`eps = 1e-5`) | RMSNorm (`rms_norm_eps`) |
 | Positions | learned `wpe` | RoPE, half-split pairs, `rope_theta` |
-| Attention | multi-head, fused QKV (`c_attn`) | grouped-query (`num_key_value_heads`), separate q/k/v/o projections, optional biases |
+| Attention | multi-head, fused QKV (`c_attn`) | grouped-query (`num_key_value_heads`), separate q/k/v/o projections, optional q/k/v/o biases |
 | MLP | `c_fc` → GELU (tanh) → `c_proj` | SwiGLU: `gate`/`up` → SiLU(gate) × up → `down` |
 | Weight layout | Conv1D `[in, out]` | `nn.Linear` `[out, in]` |
 | Output head | `wte` rows | `lm_head.weight`, or `model.embed_tokens.weight` when tied |
@@ -103,15 +103,15 @@ cargo run --release -- generate sample/model.safetensors sample/config.json samp
 ```
 
 `sample/llama/` is a tiny two-layer Qwen3-style model (RMSNorm, half-split RoPE
-with `head_dim` 4, grouped-query attention, SwiGLU, q/k/v biases, q/k norms,
-separate `lm_head`) using the same interface:
+with `head_dim` 4, grouped-query attention, SwiGLU, q/k/v/o projection biases,
+q/k norms, separate `lm_head`) using the same interface:
 
 ```sh
 cargo run --release -- logits sample/llama/model.safetensors sample/llama/config.json sample/llama/ids.json
-# [-2.0202758,-1.5982224,-0.7426725,0.17214574,-0.7481325,-1.9994395,-1.3963823,-1.674614,0.7831962,-0.7491616,-0.9712773,-0.6938702]
+# [-2.4824624,-3.378154,0.14083329,-0.084011175,-0.4033228,-2.804176,-1.4524046,-0.9104563,-0.48396945,-1.5194889,-2.5378606,-1.5331166]
 
 cargo run --release -- generate sample/llama/model.safetensors sample/llama/config.json sample/llama/ids.json sample/llama/tokens.json
-# [8,2,3,2]
+# [2,4,4,4]
 ```
 
 ## Running on GPT-2
@@ -183,25 +183,29 @@ src/
 
 ## Tests
 
-`cargo test` runs 135 unit tests across the modules — safetensors parsing
-(dtypes, alignment, duplicate keys/fields, metadata, range coverage, shape and
-bounds handling), math kernels, sampling (including large uniform
+`cargo test` runs 139 unit tests across the modules — safetensors parsing
+(dtypes, alignment, duplicate keys/fields, metadata, range coverage, shape
+and bounds handling), math kernels, sampling (including large uniform
 vocabularies), config detection/validation for both families, GPT-2 and
 Llama/Qwen forward passes (including step-by-step vs full-sequence KV-cache
-equivalence and state contracts), and the shared generation loop — plus 16 CLI
+equivalence and state contracts), and the shared generation loop — plus 17 CLI
 integration tests in `tests/cli.rs` that run the binary against `sample/` and
 `sample/llama/`. The Llama/Qwen forward pass and the `sample/llama/` logits
 were checked against an independent float64 NumPy implementation (max abs diff
-~2e-7).
+~2e-6).
 
 ## Scope and limits
 
 - Supports GPT-2 and dense Llama/Qwen-family decoders that follow the Hugging
-  Face layout above. Mixture-of-experts checkpoints, Mistral and sliding-window
-  configurations, unsupported `model_type` values, and non-default RoPE
-  variants or settings are rejected with explicit errors. Explicit
+  Face layout above. Mixture-of-experts checkpoints, Mistral and active
+  sliding-window configurations, unsupported `model_type` values, and
+  non-default or partial RoPE settings (including top-level
+  `partial_rotary_factor`) are rejected with explicit errors; inactive Qwen
+  sliding-window metadata is tolerated and validated. Explicit
   `tie_word_embeddings: true` overrides a separate head and uses the
   embeddings; `tie_word_embeddings: false` requires `lm_head.weight`.
+- Inspection commands reject non-finite input rows and computed outputs with
+  row/column error messages.
 - Token IDs in, token IDs out: there is no tokenizer, so prompts and outputs are
   JSON arrays of integer token IDs.
 - `F32`, `I32`, `F16`, and `BF16` safetensors dtypes; no quantized weights.

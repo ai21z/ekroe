@@ -13,6 +13,22 @@ pub struct Gpt2Config {
     pub vocab_size: Option<usize>,
 }
 
+impl Gpt2Config {
+    pub fn qkv_width(&self) -> Result<usize> {
+        if self.n_embd == 0 {
+            bail!("n_embd must be greater than 0");
+        }
+        if self.n_head == 0 || !self.n_embd.is_multiple_of(self.n_head) {
+            bail!(
+                "n_embd {} must be divisible by n_head {}",
+                self.n_embd,
+                self.n_head
+            );
+        }
+        self.n_embd.checked_mul(3).context("n_embd is too large")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LlamaConfig {
     pub hidden_size: usize,
@@ -52,6 +68,10 @@ struct RawLlamaConfig {
     rms_norm_eps: f32,
     #[serde(default)]
     rope_theta: Option<f32>,
+    #[serde(default)]
+    rope_type: Option<String>,
+    #[serde(default)]
+    partial_rotary_factor: Option<f32>,
     #[serde(default)]
     rope_scaling: Option<serde_json::Value>,
     #[serde(default)]
@@ -96,7 +116,7 @@ pub fn parse_config(text: &str) -> Result<ModelConfig> {
         }
         reject_moe(&value, Some(model_type))?;
         if model_type != "gpt2" {
-            reject_sliding_window(&value)?;
+            reject_sliding_window(&value, Some(model_type))?;
         }
         if GPT2_MODEL_TYPES.contains(&model_type.as_str()) {
             let config: Gpt2Config = serde_json::from_value(value).context(
@@ -116,7 +136,7 @@ pub fn parse_config(text: &str) -> Result<ModelConfig> {
         );
     }
     reject_moe(&value, None)?;
-    reject_sliding_window(&value)?;
+    reject_sliding_window(&value, None)?;
     if value.get("n_embd").is_some() {
         let config: Gpt2Config = serde_json::from_value(value)
             .context("config.json is not a valid GPT-2 config (needs n_embd, n_head, n_layer)")?;
@@ -159,10 +179,14 @@ fn reject_moe(value: &serde_json::Value, model_type: Option<&str>) -> Result<()>
     Ok(())
 }
 
-fn reject_sliding_window(value: &serde_json::Value) -> Result<()> {
+fn reject_sliding_window(value: &serde_json::Value, model_type: Option<&str>) -> Result<()> {
     let Some(object) = value.as_object() else {
         return Ok(());
     };
+    let is_qwen_family = matches!(
+        model_type,
+        Some("qwen" | "qwen2" | "qwen2_5" | "qwen2.5" | "qwen3")
+    );
     let explicit_switch = match object.get("use_sliding_window") {
         None => None,
         Some(value) if value.is_null() => None,
@@ -173,7 +197,29 @@ fn reject_sliding_window(value: &serde_json::Value) -> Result<()> {
     if explicit_switch == Some(true) {
         bail!("config.json: sliding-window attention is not supported");
     }
+    if let Some(layer_types) = object.get("layer_types")
+        && !layer_types.is_null()
+    {
+        let layer_types = layer_types.as_array().with_context(|| {
+            format!("config.json: layer_types must be an array, got {layer_types}")
+        })?;
+        for (index, layer_type) in layer_types.iter().enumerate() {
+            let layer_type = layer_type.as_str().with_context(|| {
+                format!("config.json: layer_types[{index}] must be a string, got {layer_type}")
+            })?;
+            match layer_type {
+                "full_attention" => {}
+                "sliding_attention" => {
+                    bail!(
+                        "config.json: sliding-window attention is not supported (layer_types[{index}] is sliding_attention)"
+                    )
+                }
+                other => bail!("config.json: unsupported layer_types[{index}] value {other:?}"),
+            }
+        }
+    }
     if explicit_switch.is_none()
+        && !is_qwen_family
         && let Some(window) = object.get("sliding_window")
         && !window.is_null()
     {
@@ -190,20 +236,7 @@ fn reject_sliding_window(value: &serde_json::Value) -> Result<()> {
 }
 
 fn validate_gpt2(config: &Gpt2Config) -> Result<()> {
-    if config.n_embd == 0 {
-        bail!("n_embd must be greater than 0");
-    }
-    if config.n_head == 0 || !config.n_embd.is_multiple_of(config.n_head) {
-        bail!(
-            "n_embd {} must be divisible by n_head {}",
-            config.n_embd,
-            config.n_head
-        );
-    }
-    config
-        .n_embd
-        .checked_mul(3)
-        .context("n_embd is too large")?;
+    config.qkv_width()?;
     Ok(())
 }
 
@@ -251,6 +284,23 @@ fn resolve_llama(raw: RawLlamaConfig) -> Result<LlamaConfig> {
             "config.json: rms_norm_eps must be a positive number, got {}",
             raw.rms_norm_eps
         );
+    }
+    if let Some(rope_type) = raw.rope_type.as_deref()
+        && rope_type != "default"
+    {
+        bail!(
+            "config.json: RoPE variant {rope_type:?} is not supported; only default RoPE is implemented"
+        );
+    }
+    if let Some(factor) = raw.partial_rotary_factor {
+        if !factor.is_finite() || factor <= 0.0 || factor > 1.0 {
+            bail!("config.json: partial_rotary_factor must be in (0, 1], got {factor}");
+        }
+        if factor != 1.0 {
+            bail!(
+                "config.json: partial rotary embeddings (partial_rotary_factor {factor}) are not supported; only full rotary embeddings are implemented"
+            );
+        }
     }
     let rope_theta = resolve_rope_theta(&raw)?;
     Ok(LlamaConfig {
@@ -575,6 +625,24 @@ mod tests {
     }
 
     #[test]
+    fn parse_config_rejects_top_level_partial_rotary_factor() {
+        let text = r#"{"hidden_size": 8, "num_attention_heads": 4, "num_hidden_layers": 1, "intermediate_size": 4, "partial_rotary_factor": 0.5}"#;
+        let error = parse_config(text).unwrap_err().to_string();
+        assert!(
+            error.contains("partial rotary embeddings") && error.contains("0.5"),
+            "{error}"
+        );
+        let text = r#"{"hidden_size": 8, "num_attention_heads": 4, "num_hidden_layers": 1, "intermediate_size": 4, "partial_rotary_factor": 1.0}"#;
+        assert!(parse_config(text).is_ok());
+        let text = r#"{"hidden_size": 8, "num_attention_heads": 4, "num_hidden_layers": 1, "intermediate_size": 4, "rope_type": "linear"}"#;
+        let error = parse_config(text).unwrap_err().to_string();
+        assert!(
+            error.contains("RoPE variant \"linear\" is not supported"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn parse_config_rejects_conflicting_or_malformed_nested_rope_theta() {
         let text = r#"{"hidden_size": 8, "num_attention_heads": 4, "num_hidden_layers": 1, "intermediate_size": 4, "rope_theta": 10000, "rope_parameters": {"rope_type": "default", "rope_theta": 64}}"#;
         let error = parse_config(text).unwrap_err().to_string();
@@ -616,18 +684,29 @@ mod tests {
             error.contains("sliding-window attention is not supported"),
             "{error}"
         );
+        let error = parse_config(
+            r#"{"model_type": "qwen3", "hidden_size": 8, "num_attention_heads": 4, "num_hidden_layers": 2, "intermediate_size": 4, "layer_types": ["full_attention", "sliding_attention"]}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("layer_types[1] is sliding_attention"),
+            "{error}"
+        );
     }
 
     #[test]
     fn parse_config_allows_inactive_sliding_window_metadata() {
-        let ModelConfig::Llama(config) = parse_config(
+        for text in [
             r#"{"model_type": "qwen2", "hidden_size": 8, "num_attention_heads": 4, "num_hidden_layers": 1, "intermediate_size": 4, "use_sliding_window": false, "sliding_window": 32768}"#,
-        )
-        .unwrap()
-        else {
-            panic!("expected a Llama config");
-        };
-        assert_eq!(config.hidden_size, 8);
+            r#"{"model_type": "qwen3", "hidden_size": 8, "num_attention_heads": 4, "num_hidden_layers": 2, "intermediate_size": 4, "sliding_window": 4096, "layer_types": ["full_attention", "full_attention"]}"#,
+            r#"{"model_type": "qwen3", "hidden_size": 8, "num_attention_heads": 4, "num_hidden_layers": 2, "intermediate_size": 4, "sliding_window": 4096}"#,
+        ] {
+            let ModelConfig::Llama(config) = parse_config(text).unwrap() else {
+                panic!("expected a Llama config");
+            };
+            assert_eq!(config.hidden_size, 8);
+        }
     }
 
     #[test]

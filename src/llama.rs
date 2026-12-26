@@ -74,6 +74,7 @@ fn layer_forward(
     let q_bias = tensors.get(&format!("{attn_prefix}.q_proj.bias"));
     let k_bias = tensors.get(&format!("{attn_prefix}.k_proj.bias"));
     let v_bias = tensors.get(&format!("{attn_prefix}.v_proj.bias"));
+    let o_bias = tensors.get(&format!("{attn_prefix}.o_proj.bias"));
     let q_norm = tensors.get(&format!("{attn_prefix}.q_norm.weight"));
     let k_norm = tensors.get(&format!("{attn_prefix}.k_norm.weight"));
     let gate_proj = tensor(tensors, &format!("{prefix}.mlp.gate_proj.weight"))?;
@@ -146,7 +147,7 @@ fn layer_forward(
                 }
             }
         }
-        let projected = linear_transposed(&mixed, o_proj, None)?;
+        let projected = linear_transposed(&mixed, o_proj, o_bias)?;
         let hidden: Vec<f32> = row_values
             .iter()
             .zip(&projected)
@@ -260,6 +261,7 @@ impl LlamaModel {
                 ("q_proj.bias", q_dim),
                 ("k_proj.bias", kv_dim),
                 ("v_proj.bias", kv_dim),
+                ("o_proj.bias", config.hidden_size),
             ] {
                 let tensor_name = format!("{attn}.{name}");
                 if tensors.contains_key(&tensor_name) {
@@ -557,6 +559,12 @@ mod tests {
                     vec![4],
                     seed + 13,
                 );
+                add(
+                    &mut tensors,
+                    &format!("{attn}.o_proj.bias"),
+                    vec![8],
+                    seed + 14,
+                );
             }
         }
         if qwen_features {
@@ -798,6 +806,55 @@ mod tests {
         let mut fallback = LlamaModel::new(tiny_config(), untied_tensors).unwrap();
         let fallback_logits = fallback.logits(&[1, 2]).unwrap();
         assert_logits_close(&tied_logits, &fallback_logits, 1e-6);
+    }
+
+    #[test]
+    fn llama_model_applies_output_projection_bias() {
+        let mut tensors = tiny_tensors(false);
+        add(
+            &mut tensors,
+            "model.layers.0.self_attn.o_proj.bias",
+            vec![8],
+            70,
+        );
+        add(
+            &mut tensors,
+            "model.layers.1.self_attn.o_proj.bias",
+            vec![8],
+            71,
+        );
+        let mut biased = LlamaModel::new(tiny_config(), tensors).unwrap();
+        let biased_logits = biased.logits(&[1, 2]).unwrap();
+        let mut plain = tiny_llama(false);
+        let plain_logits = plain.logits(&[1, 2]).unwrap();
+        let max_diff = biased_logits
+            .iter()
+            .zip(&plain_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff > 1e-3,
+            "o_proj.bias did not influence logits: {max_diff}"
+        );
+    }
+
+    #[test]
+    fn llama_model_rejects_wrong_output_bias_shape() {
+        let mut tensors = tiny_tensors(false);
+        add(
+            &mut tensors,
+            "model.layers.0.self_attn.o_proj.bias",
+            vec![7],
+            72,
+        );
+        let error = LlamaModel::new(tiny_config(), tensors)
+            .err()
+            .expect("wrong o_proj.bias shape should fail")
+            .to_string();
+        assert!(
+            error.contains("model.layers.0.self_attn.o_proj.bias has shape"),
+            "{error}"
+        );
     }
 
     #[test]

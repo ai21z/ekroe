@@ -26,9 +26,23 @@ fn read_ids(path: &str) -> Result<Vec<usize>> {
     serde_json::from_str(&text).context("ids.json must be an array of token IDs")
 }
 
+fn ensure_finite_rows(label: &str, rows: &[Vec<f32>]) -> Result<()> {
+    for (row_index, row) in rows.iter().enumerate() {
+        for (column_index, &value) in row.iter().enumerate() {
+            if !value.is_finite() {
+                bail!("{label}: row {row_index} column {column_index} is not finite ({value})");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn read_rows(path: &str) -> Result<Vec<Vec<f32>>> {
     let text = fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
-    serde_json::from_str(&text).context("input.json must be an array of rows")
+    let rows: Vec<Vec<f32>> =
+        serde_json::from_str(&text).context("input.json must be an array of rows")?;
+    ensure_finite_rows("input.json", &rows)?;
+    Ok(rows)
 }
 
 fn parse_layer(layer: &str) -> Result<usize> {
@@ -50,6 +64,7 @@ fn embed(model: &str, ids_path: &str) -> Result<String> {
     let wpe = tensor(&tensors, "wpe.weight")?;
     let ids = read_ids(ids_path)?;
     let embeddings = embedding_rows(&ids, wte, wpe)?;
+    ensure_finite_rows("embed", &embeddings)?;
     serde_json::to_string(&embeddings).context("serializing embeddings to JSON")
 }
 
@@ -80,6 +95,7 @@ fn attn(model: &str, config_path: &str, layer: &str, input_path: &str) -> Result
         &config,
         &mut cache,
     )?;
+    ensure_finite_rows("attn", &outputs)?;
     serde_json::to_string(&outputs).context("serializing attention output to JSON")
 }
 
@@ -97,6 +113,7 @@ fn block(model: &str, config_path: &str, layer: &str, input_path: &str) -> Resul
     let rows = read_rows(input_path)?;
     let mut cache = LayerCache::new(config.n_head)?;
     let outputs = block_layer(&rows, &tensors, layer, &config, &mut cache)?;
+    ensure_finite_rows("block", &outputs)?;
     serde_json::to_string(&outputs).context("serializing block output to JSON")
 }
 

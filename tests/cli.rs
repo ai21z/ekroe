@@ -19,8 +19,18 @@ const SAMPLE_LOGITS: [f32; 12] = [
 ];
 
 const LLAMA_SAMPLE_LOGITS: [f32; 12] = [
-    -2.0202758, -1.5982224, -0.7426725, 0.17214574, -0.7481325, -1.9994395, -1.3963823, -1.674614,
-    0.7831962, -0.7491616, -0.9712773, -0.6938702,
+    -2.4824624,
+    -3.378154,
+    0.14083329,
+    -0.084011175,
+    -0.4033228,
+    -2.804176,
+    -1.4524046,
+    -0.9104563,
+    -0.48396945,
+    -1.5194889,
+    -2.5378606,
+    -1.5331166,
 ];
 
 fn sample(name: &str) -> String {
@@ -128,7 +138,7 @@ fn generate_greedy_matches_llama_sample_model() {
     ]);
     assert!(output.status.success(), "stderr: {}", stderr(&output));
     let generated: Vec<usize> = serde_json::from_str(&stdout(&output)).expect("generated JSON");
-    assert_eq!(generated, vec![8, 2, 3, 2]);
+    assert_eq!(generated, vec![2, 4, 4, 4]);
 }
 
 #[test]
@@ -189,7 +199,7 @@ fn rejects_position_overflow_before_reading_randoms() {
 #[test]
 fn sampling_reads_randoms_from_stdin() {
     let tokens = temp_file("sample-one", r#"{"count": 1, "temperature": 1.0}"#);
-    for (random, expected) in [("0.0", 8usize), ("0.9", 6), ("0.99999", 0)] {
+    for (random, expected) in [("0.0", 2usize), ("0.9", 11), ("0.99999", 1)] {
         let output = run_with_stdin(
             &[
                 "generate",
@@ -307,6 +317,55 @@ fn inspection_commands_reject_oversized_gpt2_configs() {
         );
     }
     let _ = fs::remove_file(&config);
+}
+
+#[test]
+fn inspection_commands_reject_non_finite_inputs_and_outputs() {
+    let nonfinite_input = temp_file("nonfinite-input", "[[1e40,1,1,1,1,1,1,1]]");
+    let overflow_input = temp_file(
+        "overflow-input",
+        "[[3e38,3e38,3e38,3e38,3e38,3e38,3e38,3e38]]",
+    );
+    for command in ["attn", "block"] {
+        let output = run(&[
+            command,
+            &sample("model.safetensors"),
+            &sample("config.json"),
+            "0",
+            &nonfinite_input,
+        ]);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{command} stderr: {}",
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).contains("input.json: row 0 column 0 is not finite"),
+            "{command} stderr: {}",
+            stderr(&output)
+        );
+        let output = run(&[
+            command,
+            &sample("model.safetensors"),
+            &sample("config.json"),
+            "0",
+            &overflow_input,
+        ]);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{command} stderr: {}",
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).contains("row 0 column 0 is not finite"),
+            "{command} stderr: {}",
+            stderr(&output)
+        );
+    }
+    let _ = fs::remove_file(&nonfinite_input);
+    let _ = fs::remove_file(&overflow_input);
 }
 
 #[test]
