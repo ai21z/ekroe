@@ -1,20 +1,28 @@
+use std::sync::mpsc;
+use std::thread;
+
 use anyhow::{Context, Result, bail};
 
-use crate::tensors::Tensor;
+use crate::tensors::{Bf16Matrix, Tensor, bf16_to_f32};
 
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
+    dot_with(a, b, |v| v)
+}
+
+#[inline(always)]
+fn dot_with<T: Copy>(a: &[f32], b: &[T], decode: impl Fn(T) -> f32) -> f32 {
     assert_eq!(a.len(), b.len(), "dot inputs must have the same length");
     let (a_chunks, a_tail) = a.as_chunks::<8>();
     let (b_chunks, b_tail) = b.as_chunks::<8>();
     let mut sums = [0.0f32; 8];
     for (x, y) in a_chunks.iter().zip(b_chunks) {
         for (sum, (x, y)) in sums.iter_mut().zip(x.iter().zip(y)) {
-            *sum += x * y;
+            *sum += x * decode(*y);
         }
     }
     let mut total = sums.iter().sum::<f32>();
     for (x, y) in a_tail.iter().zip(b_tail) {
-        total += x * y;
+        total += x * decode(*y);
     }
     total
 }
@@ -31,19 +39,91 @@ pub fn dot_rows(input: &[f32], weight: &Tensor) -> Result<Vec<f32>> {
     if columns == 0 {
         bail!("weight must have a positive column count");
     }
+    let expected = rows
+        .checked_mul(columns)
+        .context("weight shape is too large")?;
+    if let Some(matrix) = weight.bf16_matrix() {
+        if matrix.elements().len() != expected {
+            bail!("weight data does not match its shape");
+        }
+        if expected >= 1024 * 1024 && rows >= 128 {
+            thread_local! {
+                static WORKER: Option<ProjectionWorker> = ProjectionWorker::start();
+            }
+            if let Some(output) = WORKER.with(|w| w.as_ref()?.project(input, matrix, rows)) {
+                return Ok(output);
+            }
+        }
+        return Ok(project_bf16(input, matrix.elements()));
+    }
     let values = weight.values()?;
-    if values.len()
-        != rows
-            .checked_mul(columns)
-            .context("weight shape is too large")?
-    {
+    if values.len() != expected {
         bail!("weight data does not match its shape");
     }
-    let mut output = Vec::with_capacity(rows);
-    for weight_row in values.chunks_exact(columns) {
-        output.push(dot(input, weight_row));
+    Ok(values
+        .chunks_exact(columns)
+        .map(|row| dot(input, row))
+        .collect())
+}
+
+struct ProjectionWorker {
+    jobs: mpsc::Sender<(Bf16Matrix, usize, Vec<f32>)>,
+    results: mpsc::Receiver<Vec<f32>>,
+}
+
+impl ProjectionWorker {
+    fn start() -> Option<Self> {
+        if thread::available_parallelism().ok()?.get() < 2 {
+            return None;
+        }
+        let (jobs, requests) = mpsc::channel::<(Bf16Matrix, usize, Vec<f32>)>();
+        let (outputs, results) = mpsc::channel();
+        thread::Builder::new()
+            .spawn(move || {
+                for (matrix, start, input) in requests {
+                    let output = project_bf16(&input, &matrix.elements()[start..]);
+                    if outputs.send(output).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self { jobs, results })
     }
-    Ok(output)
+
+    fn project(&self, input: &[f32], matrix: &Bf16Matrix, rows: usize) -> Option<Vec<f32>> {
+        let split = (rows / 2) * input.len();
+        self.jobs
+            .send((matrix.clone(), split, input.to_vec()))
+            .ok()?;
+        let mut output = project_bf16(input, &matrix.elements()[..split]);
+        output.extend(self.results.recv().ok()?);
+        Some(output)
+    }
+}
+
+fn project_bf16(input: &[f32], matrix: &[[u8; 2]]) -> Vec<f32> {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: the runtime check guarantees AVX2 for this call.
+        return unsafe { bf16_rows_avx2(input, matrix) };
+    }
+    bf16_rows(input, matrix)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn bf16_rows_avx2(input: &[f32], matrix: &[[u8; 2]]) -> Vec<f32> {
+    bf16_rows(input, matrix)
+}
+
+#[inline(always)]
+fn bf16_rows(input: &[f32], matrix: &[[u8; 2]]) -> Vec<f32> {
+    let mut out = Vec::with_capacity(matrix.len() / input.len());
+    for row in matrix.chunks_exact(input.len()) {
+        out.push(dot_with(input, row, bf16_to_f32));
+    }
+    out
 }
 
 pub fn softmax_in_place(weights: &mut [f32]) {
@@ -77,53 +157,49 @@ pub fn linear(row: &[f32], weight: &Tensor, bias: &Tensor) -> Result<Vec<f32>> {
             bias_values.len()
         );
     }
-    let weight_values = weight.values()?;
     let mut out = bias_values.to_vec();
-    for (i, &input) in row.iter().enumerate() {
-        let start = i * out_dim;
-        let weight_row = weight_values
-            .get(start..start + out_dim)
-            .context("weight data does not match its shape")?;
-        for (value, &w) in out.iter_mut().zip(weight_row) {
-            *value += input * w;
-        }
+    if let Some(matrix) = weight.bf16_matrix() {
+        accumulate(row, matrix.elements(), &mut out, bf16_to_f32)?;
+    } else {
+        accumulate(row, weight.values()?, &mut out, |v| v)?;
     }
     Ok(out)
 }
 
-pub fn linear_transposed(row: &[f32], weight: &Tensor, bias: Option<&Tensor>) -> Result<Vec<f32>> {
-    let [out_dim, in_dim] = weight.shape.as_slice() else {
-        bail!("weight must have shape [out, in]");
-    };
-    let out_dim = usize::try_from(*out_dim).context("output size does not fit in usize")?;
-    let in_dim = usize::try_from(*in_dim).context("input size does not fit in usize")?;
-    if row.len() != in_dim {
-        bail!("row has {} numbers, weight expects {in_dim}", row.len());
-    }
-    let weight_values = weight.values()?;
-    if weight_values.len() != out_dim * in_dim {
+fn accumulate<T: Copy>(
+    row: &[f32],
+    weights: &[T],
+    out: &mut [f32],
+    decode: impl Fn(T) -> f32,
+) -> Result<()> {
+    if row.len().checked_mul(out.len()) != Some(weights.len()) {
         bail!("weight data does not match its shape");
     }
-    let bias_values = match bias {
-        Some(bias) => {
-            let values = bias.values()?;
-            if values.len() != out_dim {
-                bail!(
-                    "bias has {} numbers, weight produces {out_dim}",
-                    values.len()
-                );
-            }
-            Some(values)
+    if out.is_empty() {
+        return Ok(());
+    }
+    for (&input, weights) in row.iter().zip(weights.chunks_exact(out.len())) {
+        for (value, &w) in out.iter_mut().zip(weights) {
+            *value += input * decode(w);
         }
-        None => None,
-    };
-    let mut out = Vec::with_capacity(out_dim);
-    for (index, weight_row) in weight_values.chunks_exact(in_dim).enumerate() {
-        let mut value = dot(row, weight_row);
-        if let Some(bias_values) = bias_values {
-            value += bias_values[index];
+    }
+    Ok(())
+}
+
+pub fn linear_transposed(row: &[f32], weight: &Tensor, bias: Option<&Tensor>) -> Result<Vec<f32>> {
+    let mut out = dot_rows(row, weight)?;
+    if let Some(bias) = bias {
+        let values = bias.values()?;
+        if values.len() != out.len() {
+            bail!(
+                "bias has {} numbers, weight produces {}",
+                values.len(),
+                out.len()
+            );
         }
-        out.push(value);
+        for (value, b) in out.iter_mut().zip(values) {
+            *value += b;
+        }
     }
     Ok(out)
 }
@@ -132,7 +208,62 @@ pub fn linear_transposed(row: &[f32], weight: &Tensor, bias: Option<&Tensor>) ->
 mod tests {
     use super::*;
 
-    use crate::tensors::test_tensor as tensor;
+    use crate::tensors::{test_bf16_matrix, test_tensor as tensor};
+
+    #[test]
+    fn packed_projections_match_expanded_weights_in_both_layouts() {
+        for width in [1, 7, 8, 9, 17, 128] {
+            let input: Vec<_> = (0..width).map(|i| (i as f32 - 4.0) / 7.0).collect();
+            let bits = (0..3 * width).map(|i| (0x3e00 + i as u16) ^ ((i as u16 % 2) << 15));
+            let expanded: Vec<_> = bits
+                .clone()
+                .map(|b| f32::from_bits(u32::from(b) << 16))
+                .collect();
+            let bias = tensor(vec![3], vec![1.0, -0.5, 0.125]);
+            let weights = test_bf16_matrix(vec![3, width], bits.clone());
+            let expected: Vec<_> = expanded
+                .chunks_exact(input.len())
+                .map(|r| dot(&input, r))
+                .collect();
+            let matrix = weights.bf16_matrix().unwrap().elements();
+            assert_eq!(bf16_rows(&input, matrix), expected);
+            assert_eq!(dot_rows(&input, &weights).unwrap(), expected);
+            let biased: Vec<_> = expected
+                .iter()
+                .zip(bias.values().unwrap())
+                .map(|(x, b)| x + b)
+                .collect();
+            assert_eq!(
+                linear_transposed(&input, &weights, Some(&bias)).unwrap(),
+                biased
+            );
+            let conv = test_bf16_matrix(vec![width, 3], bits);
+            let reference = tensor(vec![width, 3], expanded);
+            assert_eq!(
+                linear(&input, &conv, &bias).unwrap(),
+                linear(&input, &reference, &bias).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn large_bf16_projection_preserves_odd_row_order_across_calls() {
+        let rows = 1025;
+        let width = 1024;
+        let weights = test_bf16_matrix(
+            vec![rows, width],
+            (0..rows).flat_map(|i| std::iter::repeat_n(0x3800 + i as u16, width as usize)),
+        );
+        for scale in [1.0, -2.0] {
+            let mut input = vec![0.0; width as usize];
+            input[0] = scale;
+            let output = dot_rows(&input, &weights).unwrap();
+            assert_eq!(output.len(), rows as usize);
+            for (i, &v) in output.iter().enumerate() {
+                assert_eq!(v, scale * f32::from_bits((0x3800 + i as u32) << 16));
+            }
+        }
+    }
 
     fn softmax(scores: &[f32]) -> Vec<f32> {
         let mut weights = scores.to_vec();

@@ -373,7 +373,7 @@ impl LlamaModel {
                     embed.shape
                 )
             })?
-            .to_vec())
+            .into_owned())
     }
 
     fn logits_from_rows(&self, rows: &[Vec<f32>]) -> Result<Vec<f32>> {
@@ -614,6 +614,40 @@ mod tests {
 
     fn tiny_llama(qwen_features: bool) -> LlamaModel {
         LlamaModel::new(tiny_config(), tiny_tensors(qwen_features)).unwrap()
+    }
+
+    #[test]
+    fn packed_bf16_steps_match_expanded_full_passes() {
+        for tied in [true, false] {
+            let mut config = tiny_config();
+            config.tie_word_embeddings = Some(tied);
+            let mut packed = tiny_tensors(true);
+            let mut expanded = tiny_tensors(true);
+            for (name, weight) in &mut packed {
+                if weight.shape.len() != 2 {
+                    continue;
+                }
+                let bits = weight
+                    .values()
+                    .unwrap()
+                    .iter()
+                    .map(|x| (x.to_bits() >> 16) as u16);
+                let values = bits
+                    .clone()
+                    .map(|b| f32::from_bits(u32::from(b) << 16))
+                    .collect();
+                expanded.insert(name.clone(), tensor(weight.shape.clone(), values));
+                *weight = crate::tensors::test_bf16_matrix(weight.shape.clone(), bits);
+            }
+            let mut model = LlamaModel::new(config.clone(), packed).unwrap();
+            let mut reference = LlamaModel::new(config, expanded).unwrap();
+            let mut ids = vec![1, 2];
+            assert_eq!(model.logits(&ids).unwrap(), reference.logits(&ids).unwrap());
+            for id in [4, 0, 3] {
+                ids.push(id);
+                assert_eq!(model.step(id).unwrap(), reference.logits(&ids).unwrap());
+            }
+        }
     }
 
     fn assert_logits_close(left: &[f32], right: &[f32], tolerance: f32) {

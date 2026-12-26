@@ -80,15 +80,17 @@ duplicate names or descriptor fields, duplicate metadata keys, non-string
 metadata, overlapping ranges, gaps, trailing bytes and mismatches between
 shape and data length.
 
-Tinfer reads the file into a shared byte buffer. It can use aligned `F32`
-tensors in place. It copies misaligned floats and expands `F16` and `BF16`
-values to `f32`. The [memory measurements](benchmarks.md#memory-use)
-show how much extra space this can take.
+Tinfer reads the file into a shared byte buffer. It reads aligned `F32`
+tensors and `BF16` matrices in place. Each BF16 weight occupies two bytes.
+Tinfer reads them in little-endian order, even at unaligned offsets, and
+widens each value to `f32` as it computes. An embedding lookup expands
+only the requested row. Tinfer copies misaligned `F32` tensors and expands
+`F16` tensors and non-matrix `BF16` tensors at load time.
 
 Tinfer keeps the raw bytes of `I32` tensors so `inspect` can display exact
 integers. It converts them to `f32` only when inference reads them. If a
-non-empty aligned `F32` tensor already needs the file buffer, `I32` tensors
-share it. Otherwise Tinfer copies the integer payloads and releases the
+non-empty aligned `F32` tensor or `BF16` matrix already needs the file buffer,
+`I32` tensors share it. Otherwise Tinfer copies the integer payloads and releases the
 file buffer after loading. On I32-only checkpoints, both copies briefly
 coexist during parsing, which raises peak memory use. Empty tensors never
 keep the buffer alive.
@@ -96,7 +98,15 @@ keep the buffer alive.
 ## CPU execution
 
 The `dot` kernel uses eight accumulators so the compiler can vectorize it.
-Decoding runs on one thread.
+On x86-64, Tinfer checks for AVX2 at runtime and uses it for BF16 row
+dot products when available. The portable path uses the same accumulation
+order. Both paths multiply and sum in `f32`.
+
+For BF16 projections with at least 128 output rows and 1,048,576 weights,
+Tinfer splits the rows between the decoding thread and one reusable worker
+when at least two CPUs are available. Each thread computes complete rows.
+Tinfer joins the results in vocabulary or projection order. If the worker
+is unavailable, the decoding thread computes all rows.
 
 Tinfer validates the output head once per scoring pass and reads contiguous
 rows. Attention reuses a single score buffer and normalizes it in place.

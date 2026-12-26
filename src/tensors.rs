@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
@@ -7,13 +8,26 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use serde::de::{self, MapAccess, Visitor};
 
-pub enum Storage {
+#[derive(Clone)]
+pub struct Bf16Matrix {
+    bytes: Arc<Vec<u8>>,
+    range: std::ops::Range<usize>,
+}
+
+impl Bf16Matrix {
+    pub fn elements(&self) -> &[[u8; 2]] {
+        self.bytes[self.range.clone()].as_chunks::<2>().0
+    }
+}
+
+enum Storage {
     Owned(Vec<f32>),
     Shared {
         bytes: Arc<Vec<u8>>,
         offset: usize,
         len: usize,
     },
+    Bf16(Bf16Matrix),
     I32 {
         bytes: Arc<Vec<u8>>,
         offset: usize,
@@ -26,6 +40,7 @@ impl fmt::Debug for Storage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Owned(values) => f.debug_tuple("Owned").field(&values.len()).finish(),
+            Self::Bf16(matrix) => f.debug_tuple("Bf16").field(&matrix.range).finish(),
             Self::Shared { bytes, offset, len } => f
                 .debug_struct("Shared")
                 .field("bytes_len", &bytes.len())
@@ -52,12 +67,24 @@ impl fmt::Debug for Storage {
 pub struct Tensor {
     pub dtype: String,
     pub shape: Vec<u64>,
-    pub storage: Storage,
+    storage: Storage,
+}
+
+pub fn bf16_to_f32(bytes: [u8; 2]) -> f32 {
+    f32::from_bits(u32::from(u16::from_le_bytes(bytes)) << 16)
 }
 
 impl Tensor {
+    pub fn bf16_matrix(&self) -> Option<&Bf16Matrix> {
+        match &self.storage {
+            Storage::Bf16(matrix) => Some(matrix),
+            _ => None,
+        }
+    }
+
     pub fn values(&self) -> Result<&[f32]> {
         match &self.storage {
+            Storage::Bf16(_) => bail!("expected a vector, got a packed BF16 matrix"),
             Storage::Owned(values) => Ok(values),
             Storage::Shared { bytes, offset, len } => {
                 let slice = bytes
@@ -93,6 +120,14 @@ impl Tensor {
     }
 
     fn inspect_preview(&self, count: usize) -> Result<Vec<serde_json::Value>> {
+        if let Some(matrix) = self.bf16_matrix() {
+            return Ok(matrix
+                .elements()
+                .iter()
+                .take(count)
+                .map(|&v| inspect_value(bf16_to_f32(v)))
+                .collect());
+        }
         match &self.storage {
             Storage::I32 {
                 bytes, offset, len, ..
@@ -356,13 +391,13 @@ pub fn parse_tensors(file: Arc<Vec<u8>>) -> Result<HashMap<String, Tensor>> {
         });
     }
     validate_coverage(&descriptors, data.len())?;
-    let has_shared_f32 = cfg!(target_endian = "little")
-        && descriptors.iter().any(|descriptor| {
-            descriptor.elements > 0
-                && descriptor.dtype == "F32"
-                && bytemuck::try_cast_slice::<u8, f32>(&data[descriptor.start..descriptor.end])
-                    .is_ok()
-        });
+    let shares_file = descriptors.iter().any(|d| {
+        d.elements > 0
+            && ((d.dtype == "BF16" && d.shape.len() == 2)
+                || (d.dtype == "F32"
+                    && cfg!(target_endian = "little")
+                    && bytemuck::try_cast_slice::<u8, f32>(&data[d.start..d.end]).is_ok()))
+    });
 
     let mut tensors = HashMap::with_capacity(descriptors.len());
     for descriptor in descriptors {
@@ -392,7 +427,7 @@ pub fn parse_tensors(file: Arc<Vec<u8>>) -> Result<HashMap<String, Tensor>> {
             "I32" => {
                 let (stored_bytes, offset) = if descriptor.elements == 0 {
                     (Arc::new(Vec::new()), 0)
-                } else if has_shared_f32 {
+                } else if shares_file {
                     (Arc::clone(&file), data_start + descriptor.start)
                 } else {
                     (Arc::new(bytes.to_vec()), 0)
@@ -412,12 +447,18 @@ pub fn parse_tensors(file: Arc<Vec<u8>>) -> Result<HashMap<String, Tensor>> {
                     .map(|chunk| f16_to_f32(u16::from_le_bytes(*chunk)))
                     .collect(),
             ),
+            "BF16" if descriptor.shape.len() == 2 && descriptor.elements > 0 => {
+                Storage::Bf16(Bf16Matrix {
+                    bytes: Arc::clone(&file),
+                    range: data_start + descriptor.start..data_start + descriptor.end,
+                })
+            }
             "BF16" => Storage::Owned(
                 bytes
                     .as_chunks::<2>()
                     .0
                     .iter()
-                    .map(|chunk| f32::from_bits(u32::from(u16::from_le_bytes(*chunk)) << 16))
+                    .map(|&chunk| bf16_to_f32(chunk))
                     .collect(),
             ),
             other => bail!("tensor {}: unsupported dtype {other}", descriptor.name),
@@ -534,7 +575,7 @@ pub fn row_count(tensor: &Tensor) -> Result<usize> {
     usize::try_from(*rows).context("row count does not fit in usize")
 }
 
-pub fn row(tensor: &Tensor, index: usize) -> Result<&[f32]> {
+pub fn row(tensor: &Tensor, index: usize) -> Result<Cow<'_, [f32]>> {
     let rows = row_count(tensor)?;
     let width = columns(tensor)?;
     if index >= rows {
@@ -545,9 +586,17 @@ pub fn row(tensor: &Tensor, index: usize) -> Result<&[f32]> {
     }
     let start = index.checked_mul(width).context("row offset overflow")?;
     let end = start.checked_add(width).context("row end overflow")?;
+    if let Some(matrix) = tensor.bf16_matrix() {
+        let row = matrix
+            .elements()
+            .get(start..end)
+            .with_context(|| format!("row {index} out of bounds"))?;
+        return Ok(Cow::Owned(row.iter().copied().map(bf16_to_f32).collect()));
+    }
     tensor
         .values()?
         .get(start..end)
+        .map(Cow::Borrowed)
         .with_context(|| format!("row {index} out of bounds"))
 }
 
@@ -572,6 +621,19 @@ pub fn expect_shape(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub fn test_bf16_matrix(shape: Vec<u64>, bits: impl Iterator<Item = u16>) -> Tensor {
+    let bytes: Vec<_> = bits.flat_map(u16::to_le_bytes).collect();
+    Tensor {
+        dtype: "BF16".to_string(),
+        shape,
+        storage: Storage::Bf16(Bf16Matrix {
+            range: 0..bytes.len(),
+            bytes: Arc::new(bytes),
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -635,7 +697,7 @@ mod tests {
     #[test]
     fn row_returns_expected_slice() {
         let t = tensor(vec![2, 2], vec![1.0, 2.0, 3.0, 4.0]);
-        assert_eq!(row(&t, 1).unwrap(), &[3.0, 4.0]);
+        assert_eq!(row(&t, 1).unwrap().as_ref(), &[3.0, 4.0]);
     }
 
     #[test]
@@ -667,7 +729,7 @@ mod tests {
         let weights = tensors.get("weights").unwrap();
         assert_eq!(weights.dtype, "F32");
         assert_eq!(weights.shape, vec![2, 2]);
-        assert_eq!(row(weights, 1).unwrap(), &[3.0, 4.0]);
+        assert_eq!(row(weights, 1).unwrap().as_ref(), &[3.0, 4.0]);
         let ids = tensors.get("ids").unwrap();
         assert_eq!(ids.dtype, "I32");
         assert!(matches!(
@@ -686,7 +748,7 @@ mod tests {
             &ids.storage,
             Storage::I32 { floats, .. } if floats.get().is_none()
         ));
-        assert_eq!(row(ids, 0).unwrap(), &[1.0, -2.0, 3.0]);
+        assert_eq!(row(ids, 0).unwrap().as_ref(), &[1.0, -2.0, 3.0]);
         assert!(matches!(
             &ids.storage,
             Storage::I32 { floats, .. } if floats.get().is_some()
@@ -710,7 +772,7 @@ mod tests {
         } else {
             assert!(matches!(weights.storage, Storage::Owned(_)));
         }
-        assert_eq!(row(weights, 0).unwrap(), &[1.5, -2.5]);
+        assert_eq!(row(weights, 0).unwrap().as_ref(), &[1.5, -2.5]);
     }
 
     #[test]
@@ -726,7 +788,7 @@ mod tests {
         let tensors = parse_tensors(Arc::new(bytes)).unwrap();
         let weights = tensors.get("weights").unwrap();
         assert!(matches!(weights.storage, Storage::Owned(_)));
-        assert_eq!(row(weights, 0).unwrap(), &[1.5, -2.5]);
+        assert_eq!(row(weights, 0).unwrap().as_ref(), &[1.5, -2.5]);
     }
 
     #[test]
@@ -831,13 +893,37 @@ mod tests {
         });
         let tensors = parse_tensors(Arc::new(safetensors_bytes(header, &data))).unwrap();
         assert_eq!(
-            row(tensors.get("half").unwrap(), 0).unwrap(),
+            row(tensors.get("half").unwrap(), 0).unwrap().as_ref(),
             &[1.0, 2.0, -1.0]
         );
         assert_eq!(
-            row(tensors.get("brain").unwrap(), 0).unwrap(),
+            row(tensors.get("brain").unwrap(), 0).unwrap().as_ref(),
             &[1.0, 2.0, -2.0]
         );
+    }
+
+    #[test]
+    fn bf16_matrix_shares_misaligned_bytes_and_preserves_special_values() {
+        let bits = [0x8000u16, 1, 0x7f80, 0xff80, 0x7fc1, 0xbf80];
+        let data: Vec<_> = bits.into_iter().flat_map(u16::to_le_bytes).collect();
+        let mut header =
+            r#"{"w":{"dtype":"BF16","shape":[2,3],"data_offsets":[0,12]}}"#.to_string();
+        if header.len().is_multiple_of(2) {
+            header.push(' ');
+        }
+        let file = Arc::new(raw_safetensors(&header, &data));
+        let tensors = parse_tensors(file.clone()).unwrap();
+        let w = &tensors["w"];
+        assert!(Arc::ptr_eq(&w.bf16_matrix().unwrap().bytes, &file));
+        for i in 0..2 {
+            let values = row(w, i).unwrap();
+            for (j, v) in values.iter().enumerate() {
+                assert_eq!(v.to_bits(), u32::from(bits[i * 3 + j]) << 16);
+            }
+        }
+        let preview = w.inspect_preview(5).unwrap();
+        assert_eq!(&preview[2..], &["+Inf", "-Inf", "NaN"]);
+        assert!(row(w, 2).is_err());
     }
 
     #[test]
@@ -995,17 +1081,18 @@ mod tests {
     }
 
     #[test]
-    fn parse_tensors_releases_file_without_shared_f32() {
+    fn parse_tensors_releases_file_without_shared_weights() {
         let mut data = Vec::new();
         for bits in [0x3f80u16, 0x4000] {
             data.extend_from_slice(&bits.to_le_bytes());
         }
         data.extend_from_slice(&42i32.to_le_bytes());
         let header = serde_json::json!({
-            "bf16": {"dtype": "BF16", "shape": [1, 2], "data_offsets": [0, 4]},
+            "bf16": {"dtype": "BF16", "shape": [2], "data_offsets": [0, 4]},
             "empty": {"dtype": "I32", "shape": [0], "data_offsets": [4, 4]},
             "scalar": {"dtype": "I32", "shape": [1], "data_offsets": [4, 8]},
             "empty_f32": {"dtype": "F32", "shape": [0], "data_offsets": [8, 8]},
+            "empty_bf16": {"dtype": "BF16", "shape": [0, 3], "data_offsets": [8, 8]},
         });
         let file = Arc::new(safetensors_bytes(header, &data));
         let tensors = parse_tensors(Arc::clone(&file)).unwrap();

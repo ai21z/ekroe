@@ -225,7 +225,7 @@ pub fn embed_row(id: usize, position: usize, wte: &Tensor, wpe: &Tensor) -> Resu
     })?;
     Ok(token_row
         .iter()
-        .zip(position_row)
+        .zip(position_row.iter())
         .map(|(token, position)| token + position)
         .collect())
 }

@@ -12,10 +12,12 @@ cargo build --release
 cargo test
 ```
 
-The 156 unit tests cover both model families, config detection and validation,
+The 160 unit tests cover both model families, config detection and validation,
 math kernels, the shared generation loop and sampling with large uniform
 vocabularies. Cache tests compare step-by-step decoding with full forward
-passes and check when a model can start or continue a sequence.
+passes and check when a model can start or continue a sequence. BF16 tests
+compare compact weights with their exact `f32` equivalents, including
+tied and untied output heads, odd row counts and unaligned data.
 
 The safetensors tests cover dtypes, alignment, duplicate keys and fields,
 metadata, range coverage, shapes and bounds. The 18 CLI tests in `tests/cli.rs`

@@ -56,25 +56,25 @@ set a temperature and supply one random number per token on stdin.
 - Dense Llama, Qwen2, Qwen2.5 and Qwen3 models can use grouped-query
   attention and a separate output head. Qwen3 also supports query and key
   normalization. Tinfer requires full attention and default RoPE.
-- Tinfer runs one sequence at a time on a single CPU thread. It caches
-  keys and values between tokens. There's no server or batching.
-- The checkpoint must fit in RAM. Tinfer can read aligned `F32` weights
-  in place and expands `F16` and `BF16` weights to `f32`. It also reads
-  `I32` tensors. Quantized and mixture-of-experts models are unsupported.
+- Tinfer caches keys and values for one sequence at a time. Large BF16
+  projections can use a second CPU thread. There's no server or batching.
+- The checkpoint must fit in RAM. Tinfer reads aligned `F32` weights and
+  `BF16` matrices in place. It expands `F16` to `f32` and supports `I32`
+  tensors. Quantized and mixture-of-experts models are unsupported.
 
 ## CPU performance
 
-We measured how many tokens Tinfer generated per second on a single
-thread of an AMD Ryzen 9 9900X. Both builds used the same four-token prompt.
+On an AMD Ryzen 9 9900X, pretrained Qwen3-0.6B generated **89% more
+tokens per second** and used **66% less peak RAM** with compact BF16 weights.
 
-| Model | Before (tokens/s) | After (tokens/s) | Change |
-| --- | ---: | ---: | --- |
-| Synthetic GPT-2 small (`F32`) | 101.01 | 100.91 | Within normal variation |
-| Qwen3-0.6B (`BF16`) | 21.34 | 21.58 | 1.1% faster |
+| Qwen3-0.6B | Tokens/second | Peak RAM |
+| --- | ---: | ---: |
+| Before, one thread | 22.59 | 4,306 MiB |
+| Compact BF16 with AVX2, one thread | 37.01 | 1,453 MiB |
+| Compact BF16 with AVX2, two threads | 42.75 | 1,453 MiB |
 
-The bigger improvement was memory use. Reading GPT-2 weights in place
-cut peak RAM by **about 46%**, from roughly 954 MB to 512 MB.
-See [Benchmarks](docs/benchmarks.md) for the measurements and test setup.
+The synthetic GPT-2 small model stayed near 100 tokens/second.
+See [Benchmarks](docs/benchmarks.md) for the test setup and earlier results.
 
 ## Documentation
 
