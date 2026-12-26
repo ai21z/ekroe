@@ -63,10 +63,15 @@ tokens and multilingual text. Tinfer switches merge algorithms above
 uninterrupted runs of up to 8,192 bytes.
 
 Five more prompts per checkpoint contained special markers. Each ran
-twice, once with the defaults and once with `--literal-specials`. With
-the flag set, Tinfer matched Hugging Face with `encode_special_tokens = true`.
+once with the defaults and once with `--literal-specials`. For the second
+run, Tinfer matched Hugging Face with `encode_special_tokens = true`.
 Separate fixtures checked overlapping added tokens, NFC matching and
 ByteLevel decoding when a character spans several added tokens.
+
+The tokenizer tests also check merges across the boundary between IDs
+255 and 256. They put the higher ID on the left, on the right and on
+both sides of a pair to exercise the switch from the lookup table to
+the hash map.
 
 The Qwen normalization tests cover two sequences that newer Unicode
 tables compose into single characters. They are U+105D2 followed by

@@ -227,15 +227,15 @@ In PowerShell, pass the path to your copy of the file.
 cargo run --release --locked --example bench_tokenizer -- 'C:\models\Qwen3-0.6B\tokenizer.json'
 ```
 
-The [suite](../examples/bench_tokenizer.rs) first checks that decoding
-each input's IDs gives back the original text. It warms up each operation,
-then reports the median, minimum and maximum time per call in microseconds
-over 11 trials.
+The [benchmark](../examples/bench_tokenizer.rs) first encodes each input
+and checks that decoding the IDs recovers the original text. After one
+warm-up per operation, it runs 11 trials and reports the median, minimum
+and maximum time per call in microseconds.
 
-The first row measures how long it takes to load and drop the tokenizer
-with the file cache warm. The remaining rows reuse the loaded tokenizer.
-`decode short` and `decode Rust` time the conversion from IDs to text.
-The other rows time encoding.
+The first row times loading and dropping the tokenizer with a warm file
+cache. All other rows reuse the loaded tokenizer. Two rows, `decode short`
+and `decode Rust`, time the conversion from IDs to text. The rest measure
+encoding.
 
 The short prompts cover English, Greek, contractions and a special marker.
 Longer inputs include prose, multilingual text and `src/sampling.rs`.
@@ -267,12 +267,12 @@ measurements reuse a loaded tokenizer.
 | 8,192 repeated letters | 625.7 → 12.6 µs | 117.0 → 12.3 µs |
 | Decode Rust source | 7.84 → 5.97 µs | 10.90 → 9.93 µs |
 
-The revised tokenizer cut the median time for all five short prompts.
+Median encoding time fell for all five short prompts.
 GPT-2 prose took about 7% longer overall, though the faster version
 varied from run to run. The largest gains came from long chunks with
-many distinct merges. On 8,192 random
-letters, Hugging Face's Rust `encode_fast` took 1.556 ms for Qwen3 and
-1.267 ms for GPT-2. Its output includes more metadata than Tinfer's IDs.
+many distinct merges. On 8,192 random letters, Hugging Face's Rust
+`encode_fast` took 1.556 ms for Qwen3 and 1.267 ms for GPT-2. Its output
+includes more metadata than Tinfer's IDs.
 
 For a single CLI call with a short prompt, loading the tokenizer still
 takes far longer than encoding the prompt. The model's tokens-per-second

@@ -67,9 +67,9 @@ or a start token, include it in the prompt. Generation continues for
 ends partway through a UTF-8 character, the output ends with `�`.
 
 By default, `encode` and `generate-text` recognize special markers such as
-`<|endoftext|>` in the input. Append `--literal-specials` to treat those
-markers as ordinary text. The flag only affects added tokens marked
-`special: true` in the checkpoint. Decoding always keeps special tokens.
+`<|endoftext|>`. If you want to quote a marker in a prompt, append
+`--literal-specials` to the command. Tinfer then treats added tokens marked
+`special: true` as ordinary text. Decoding always keeps special tokens.
 
 `decode` and `generate-text` limit decoded text to 16 MiB by default.
 Set `TINFER_MAX_DECODE_BYTES` to a positive integer to change the limit.

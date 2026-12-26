@@ -22,14 +22,20 @@ architecture detection, optional fields and output weight selection.
 ## From text to IDs
 
 Tinfer reads the vocabulary and ranked byte-pair encoding (BPE) merges
-from `tokenizer.json`. It first matches added tokens marked
-`normalized: false` in the original text. Qwen then normalizes each
-unmatched span to NFC. GPT-2 leaves it unchanged. Both tokenizers then
-match tokens marked `normalized: true`. Each pass takes the earliest
-match and breaks ties by choosing the longest token.
+from `tokenizer.json`. Before it merges any bytes, it looks for added
+tokens in two passes. Each pass takes the earliest match. If several
+tokens start at the same position, the longest wins.
 
-Qwen uses `unicode-normalization-alignments` 0.1.12 to match Hugging
-Face Tokenizers 0.22.2.
+The first pass matches tokens marked `normalized: false` against the
+original text. Qwen normalizes the remaining text to NFC with
+`unicode-normalization-alignments` 0.1.12 to match Hugging Face Tokenizers
+0.22.2. GPT-2 leaves the text unchanged. The second pass looks for
+tokens marked `normalized: true`.
+
+With `--literal-specials`, a special marker stays in the text. Suppose
+the first pass finds the special marker `ha!`. It resumes searching
+after the marker, so it skips the ordinary added token `a!` inside it.
+If `a!` belongs to the second pass, that pass can still match it.
 
 Tinfer splits off leading ASCII words, contractions and digits directly.
 When it can't determine the next boundary, `fancy-regex` splits the rest
@@ -41,12 +47,15 @@ left to right. The vocabulary supplies the new ID. Merges stop at chunk
 boundaries. For example, Qwen splits `11` into two digits before merging,
 while GPT-2 can encode it as one token.
 
-A single byte needs no merge. For two bytes, one lookup decides whether
-to merge the pair. For longer chunks up to 32 bytes, Tinfer scans a small
-array of ranks. Larger chunks use a priority queue ordered by rank and
-then position. After each merge, only the neighboring pairs need new ranks.
-Tinfer discards outdated entries as they reach the front of the queue.
-Repeated symbols can merge in rounds if no new pair takes priority.
+A single byte needs no merge. Two bytes need one lookup. For chunks of
+3 to 32 bytes, Tinfer keeps the IDs and merge ranks on the stack.
+Longer chunks use a priority queue ordered by rank, then position.
+After a merge, only the neighboring pairs need new ranks. Tinfer skips
+stale entries when they reach the front of the queue.
+
+If a long chunk repeats the same byte, Tinfer looks up its ID once.
+It can merge identical pairs in rounds until a new pair takes priority
+or a round leaves an unpaired token.
 
 For vocabularies with at least 256 entries, a direct lookup table holds
 ranks for pairs of IDs below 256. It costs 512 KiB on a 64-bit machine.
@@ -172,7 +181,11 @@ Release builds use LTO, one codegen unit and `panic = "abort"`.
 ```
 src/
   main.rs       CLI parsing and command dispatch
-  tokenizer.rs  GPT-2 and Qwen byte-level BPE, added tokens, UTF-8 decoding
+  tokenizer/
+    mod.rs      GPT-2 and Qwen tokenization, added tokens, UTF-8 decoding
+    loader.rs   tokenizer.json parsing, validation and vocabulary loading
+    bpe.rs      merge ranks and byte-pair encoding
+    tests.rs    tokenizer regression tests
   config.rs     GPT-2 and Llama/Qwen config parsing, defaults, validation
   tensors.rs    safetensors parsing, Tensor storage, row access, inspect
   math.rs       dot, dot_rows, softmax_in_place, silu, linear [in, out], linear_transposed [out, in]

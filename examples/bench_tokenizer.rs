@@ -1,4 +1,4 @@
-#[path = "../src/tokenizer.rs"]
+#[path = "../src/tokenizer/mod.rs"]
 mod tokenizer;
 
 use std::env;
