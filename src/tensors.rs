@@ -358,7 +358,8 @@ pub fn parse_tensors(file: Arc<Vec<u8>>) -> Result<HashMap<String, Tensor>> {
     validate_coverage(&descriptors, data.len())?;
     let has_shared_f32 = cfg!(target_endian = "little")
         && descriptors.iter().any(|descriptor| {
-            descriptor.dtype == "F32"
+            descriptor.elements > 0
+                && descriptor.dtype == "F32"
                 && bytemuck::try_cast_slice::<u8, f32>(&data[descriptor.start..descriptor.end])
                     .is_ok()
         });
@@ -367,6 +368,7 @@ pub fn parse_tensors(file: Arc<Vec<u8>>) -> Result<HashMap<String, Tensor>> {
     for descriptor in descriptors {
         let bytes = &data[descriptor.start..descriptor.end];
         let storage = match descriptor.dtype.as_str() {
+            "F32" if descriptor.elements == 0 => Storage::Owned(Vec::new()),
             "F32" => {
                 if cfg!(target_endian = "little")
                     && bytemuck::try_cast_slice::<u8, f32>(bytes).is_ok()
@@ -1003,6 +1005,7 @@ mod tests {
             "bf16": {"dtype": "BF16", "shape": [1, 2], "data_offsets": [0, 4]},
             "empty": {"dtype": "I32", "shape": [0], "data_offsets": [4, 4]},
             "scalar": {"dtype": "I32", "shape": [1], "data_offsets": [4, 8]},
+            "empty_f32": {"dtype": "F32", "shape": [0], "data_offsets": [8, 8]},
         });
         let file = Arc::new(safetensors_bytes(header, &data));
         let tensors = parse_tensors(Arc::clone(&file)).unwrap();
@@ -1021,6 +1024,9 @@ mod tests {
             vec![serde_json::json!(42)]
         );
         assert_eq!(tensors.get("scalar").unwrap().values().unwrap(), &[42.0]);
+        let empty_f32 = tensors.get("empty_f32").unwrap();
+        assert!(empty_f32.values().unwrap().is_empty());
+        assert!(matches!(&empty_f32.storage, Storage::Owned(values) if values.is_empty()));
     }
 
     #[test]

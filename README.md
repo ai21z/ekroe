@@ -184,9 +184,12 @@ src/
   overlapping ranges, gaps, trailing bytes, and shape/length mismatches are
   rejected. `I32` tensors keep shared raw bytes for exact `inspect` integers
   and convert to `f32` lazily only when inference reads their values. When no
-  aligned `F32` tensor keeps the checkpoint buffer alive, `I32` payloads are
-  copied into independent storage so the original file is released after
-  loading; empty `I32` tensors never retain the file.
+  non-empty aligned `F32` tensor keeps the checkpoint buffer alive, `I32`
+  payloads are copied into independent storage so the original file is released
+  after loading; empty tensors never retain the file. For I32-only checkpoints
+  this copy briefly increases peak load memory because the original file and
+  copied payloads coexist during parsing; the original file is released once
+  loading completes.
 - The dot product accumulates eight lanes so the compiler vectorizes it;
   decoding stays single-threaded because the matvecs are memory-bandwidth
   bound (threading the vocabulary projection measured no gain). Vocabulary
