@@ -1,10 +1,10 @@
-# Tinfer
+![Ekroe](docs/assets/ekroe-wordmark-dark.png)
 
 *Tiny inference. Pure Rust.*
 
-[![CI](https://github.com/ai21z/tinfer/actions/workflows/ci.yml/badge.svg)](https://github.com/ai21z/tinfer/actions/workflows/ci.yml)
+[![CI](https://github.com/ai21z/ekroe/actions/workflows/ci.yml/badge.svg)](https://github.com/ai21z/ekroe/actions/workflows/ci.yml)
 
-Tinfer runs GPT-2, dense Llama and dense Qwen models on your CPU.
+Ekroe runs GPT-2, dense Llama and dense Qwen models on your CPU.
 It computes the forward pass from scratch in Rust, without ML libraries.
 
 GPT-2 and Qwen accept text prompts when the checkpoint includes a
@@ -65,10 +65,10 @@ set a temperature and supply one random number per token on stdin.
 - GPT-2 uses learned positions and shares its input and output weights.
 - Dense Llama, Qwen2, Qwen2.5 and Qwen3 models can use grouped-query
   attention and a separate output head. Qwen3 also supports query and key
-  normalization. Tinfer requires full attention and default RoPE.
-- Tinfer caches keys and values for one sequence at a time. Large BF16
+  normalization. Ekroe requires full attention and default RoPE.
+- Ekroe caches keys and values for one sequence at a time. Large BF16
   projections can use multiple CPU threads. There's no server or batching.
-- The checkpoint must fit in RAM. Tinfer reads aligned `F32` weights and
+- The checkpoint must fit in RAM. Ekroe reads aligned `F32` weights and
   `BF16` matrices in place. It expands `F16` to `f32` and supports `I32`
   tensors. Quantized and mixture-of-experts models are unsupported.
 
@@ -84,7 +84,7 @@ finish short requests sooner.
 | Default, two threads | 32.77 | 91 ms |
 | Packed BF16, four threads | 50.66 | 536 ms |
 
-Set `TINFER_PACK_BF16=1` on a supported AVX-512 CPU to try packing.
+Set `EKROE_PACK_BF16=1` on a supported AVX-512 CPU to try packing.
 The [benchmark guide](docs/benchmarks.md) shows how to compare thread
 counts on your CPU. You can also [time the tokenizer](docs/benchmarks.md#tokenizer)
 without downloading model weights.

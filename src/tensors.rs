@@ -1149,7 +1149,7 @@ mod tests {
             "ids": {"dtype": "I32", "shape": [4], "data_offsets": [0, 16]},
         });
         let path = std::env::temp_dir().join(format!(
-            "tinfer-inspect-i32-{}.safetensors",
+            "ekroe-inspect-i32-{}.safetensors",
             std::process::id()
         ));
         std::fs::write(&path, safetensors_bytes(header, &data)).unwrap();
@@ -1177,7 +1177,7 @@ mod tests {
             data.extend_from_slice(&value.to_le_bytes());
         }
         let path =
-            std::env::temp_dir().join(format!("tinfer-inspect-{}.safetensors", std::process::id()));
+            std::env::temp_dir().join(format!("ekroe-inspect-{}.safetensors", std::process::id()));
         std::fs::write(&path, safetensors_bytes(header, &data)).unwrap();
         let output = inspect(path.to_str().unwrap()).unwrap();
         let _ = std::fs::remove_file(&path);
