@@ -12,9 +12,16 @@ env:
 
 jobs:
   rust:
-    name: Format, clippy, tests
-    runs-on: ubuntu-24.04
+    name: Rust (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust 1.101.0
@@ -31,6 +38,8 @@ jobs:
         run: cargo +"$PINNED_RUST" test --locked
       - name: Release tests (Rust 1.101.0)
         run: cargo +"$PINNED_RUST" test --release --locked
+      - name: Build release CLI
+        run: cargo +"$PINNED_RUST" build --release --locked
       - name: Install latest stable
         run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
       - name: Check latest stable differs from pinned
@@ -55,3 +64,12 @@ jobs:
       - name: Release tests (latest stable)
         if: steps.stable.outputs.run == 'true'
         run: cargo +stable test --release --locked
+
+  required:
+    name: Format, clippy, tests
+    needs: rust
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require both platforms to pass
+        run: test "${{ needs.rust.result }}" = success

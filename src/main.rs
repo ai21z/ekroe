@@ -378,6 +378,9 @@ fn bench(model_path: &str, config_path: &str, ids_path: &str, steps: &str) -> Re
 
 const USAGE: &str = "usage: ekroe <command> [arguments]
 
+  -h, --help
+  -V, --version
+
   inspect <model.safetensors>
   embed <model.safetensors> <ids.json>
   attn <model.safetensors> <config.json> <layer> <input.json>
@@ -416,6 +419,7 @@ fn run() -> Result<()> {
     let (command, args) = args.split_first().context(USAGE)?;
     let json = match (command.as_str(), args) {
         ("-h" | "--help", []) => USAGE.to_owned(),
+        ("-V" | "--version", []) => concat!("ekroe ", env!("CARGO_PKG_VERSION")).to_owned(),
         ("encode", [path, text, options @ ..]) => {
             let literal = literal_specials(options)?;
             let mut tokenizer = Tokenizer::load(path)?;

@@ -1,0 +1,29 @@
+{
+  "labels": [
+    {
+      "name": "performance",
+      "color": "FBCA04",
+      "description": "Load time, prompt latency, decode speed or memory use"
+    },
+    {
+      "name": "model support",
+      "color": "5319E7",
+      "description": "Checkpoint formats, model architectures or tokenizers"
+    },
+    {
+      "name": "integration",
+      "color": "0075CA",
+      "description": "Calling Ekroe from another application"
+    }
+  ],
+  "milestones": [
+    {
+      "title": "v0.1.0",
+      "description": "Ship the CPU CLI for Windows and Linux x64 with tested examples and SHA-256 checksums."
+    },
+    {
+      "title": "v0.2.0",
+      "description": "Run successive prompts without reloading the model and verify that each prompt starts with a fresh cache."
+    }
+  ]
+}

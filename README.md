@@ -13,9 +13,13 @@ score every possible next token or inspect a `safetensors` file.
 
 ## Quick start
 
-The repository pins Rust 1.101.0 and includes two tiny models you can
-run without downloading a checkpoint. Start with the GPT-2 sample from
-the repository root. It has random weights and a 12-token vocabulary.
+Both sample models are included. The GPT-2 sample has random weights
+and a 12-token vocabulary.
+
+If you're building from source, run the examples from the repository
+root. The project pins Rust 1.101.0. If you downloaded a release,
+open the extracted folder and replace `cargo run --release --` with
+`./ekroe` on Linux or `.\ekroe.exe` in Windows PowerShell.
 
 ```sh
 cargo run --release -- encode sample/tokenizer.json 'ha ha!'
@@ -24,7 +28,8 @@ cargo run --release -- generate-text sample 'ha ha!' sample/tokens.json
 # "hahaha."
 ```
 
-The same prompt is in `ids.json`. This command prints the four new token IDs.
+`ids.json` contains the same prompt as token IDs. This command prints
+the four new IDs.
 
 ```sh
 cargo run --release -- generate sample/model.safetensors sample/config.json sample/ids.json sample/tokens.json
@@ -94,6 +99,7 @@ without downloading model weights.
 - [Configuration and CLI](docs/configuration.md) covers pretrained checkpoints, command arguments and sampling.
 - [Architecture](docs/architecture.md) follows a token through the model and maps each step to the Rust source.
 - [Validation](docs/validation.md) includes sample logits, test commands and comparisons with Hugging Face Transformers.
+- [Changelog](CHANGELOG.md) and [release checklist](docs/releases.md).
 
 ## License
 

@@ -613,6 +613,17 @@ fn help_flag_prints_usage() {
 }
 
 #[test]
+fn version_matches_cargo_package() {
+    let expected = format!("ekroe {}", env!("CARGO_PKG_VERSION"));
+    for flag in ["-V", "--version"] {
+        let output = run(&[flag]);
+        assert!(output.status.success());
+        assert_eq!(stdout(&output), expected);
+        assert!(output.stderr.is_empty());
+    }
+}
+
+#[test]
 fn rejects_trailing_arguments_before_opening_files() {
     for (command, arity) in [
         ("inspect", 1),
@@ -622,12 +633,14 @@ fn rejects_trailing_arguments_before_opening_files() {
         ("logits", 3),
         ("generate", 4),
         ("--help", 0),
+        ("--version", 0),
     ] {
         let mut args = vec![command];
         args.extend(std::iter::repeat_n("file", arity));
         args.push("--bogus");
         let out = run(&args);
         assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
         assert!(
             stderr(&out).contains("usage: ekroe "),
             "{command}: {}",

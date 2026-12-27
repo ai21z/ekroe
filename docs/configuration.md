@@ -35,14 +35,39 @@ IDs as a JSON array in `ids.json` and run [`generate`](../README.md#quick-start)
 | `generate` | `<model.safetensors> <config.json> <ids.json> <tokens.json>` | generated token IDs |
 | `bench` | `<model.safetensors> <config.json> <ids.json> <steps>` | loading and first-prompt times, six decode rates and their median |
 
-Run `ekroe -h` or `ekroe --help` to list the commands. Only `embed`,
-`attn` and `block` require GPT-2. Layer numbers start at zero.
+Run `ekroe --help` to list the commands and `ekroe --version` to identify
+the build. The short forms are `-h` and `-V`. Only `embed`, `attn` and
+`block` require GPT-2. Layer numbers start at zero.
 
 For `attn` and `block`, `input.json` is an array of rows, one per position.
 Ekroe uses a buffered reader and checks each row against `n_embd` as it
 arrives. For non-finite inputs or outputs, the layer commands report the
 row and column. The `inspect` command labels non-finite values in the
 checkpoint so the result stays valid JSON.
+
+## Calling Ekroe from an app
+
+Pass the arguments as a list so the shell never interprets the prompt.
+Check the exit status first. On success, each command in the table writes
+one JSON value to stdout. On failure, read the error from stderr. Help
+and version output are plain text.
+
+This Python example runs from the repository root after a release build.
+
+```python
+import json
+import subprocess
+
+result = subprocess.run(
+    ["./target/release/ekroe", "generate-text", "sample", "ha ha!", "sample/tokens.json"],
+    capture_output=True, check=True, encoding="utf-8",
+)
+print(json.loads(result.stdout))  # hahaha.
+```
+
+Each generation call starts a new process and loads the checkpoint again.
+To measure how long users wait, time the whole generation call. The
+decode rate from `bench` excludes loading and prompt processing.
 
 ## Text prompts
 
