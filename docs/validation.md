@@ -3,13 +3,17 @@
 ## Local checks
 
 Ekroe requires Rust 1.101.0 or newer. The repository's `rust-toolchain.toml`
-pins 1.101.0 and includes `rustfmt` and `clippy`. CI tests 1.101.0 and
-also runs on the latest stable release when the versions differ.
+pins 1.101.0 and includes `rustfmt` and `clippy`. CI runs on Windows
+and Linux. Both platforms also test the latest stable release when it
+differs from the pinned version.
 
 ```sh
-cargo build --release
-./target/release/ekroe --help
-cargo test
+cargo fmt --all --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo test --release --locked
+cargo build --release --locked
+./target/release/ekroe --version
 ```
 
 Unit tests cover both model families, config detection and validation,
@@ -83,6 +87,17 @@ On Qwen3-0.6B, a separate check used Hugging Face to encode the prompt
 and decode the output of Ekroe's ID-based `generate`. The eight-token
 continuations matched `generate-text` for two greedy prompts and one
 sampled Greek prompt using the same random numbers.
+
+To repeat the greedy check, use the [benchmark checkpoint](benchmarks.md#hardware-and-method)
+and its `tokenizer.json`. Set `count` to 8 and omit temperature. Pass
+`The capital of France is` without a chat template. The Windows release
+binary returned the results below with BF16 packing both off and on.
+
+| Command | Expected JSON |
+| --- | --- |
+| `encode` | `[785,6722,315,9625,374]` |
+| `generate` | `[12095,13,576,6722,315,15344,374,21718]` |
+| `generate-text` | `" Paris. The capital of Italy is Rome"` |
 
 Qwen3-0.6B has 151,936 output rows, but its tokenizer can decode only
 151,669 IDs. With the prompt "The capital of France is", temperature 2

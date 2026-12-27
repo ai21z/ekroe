@@ -1,0 +1,25 @@
+# Changelog
+
+This log follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+The [release guide](docs/releases.md) explains how versions change and
+which parts of the CLI are public.
+
+## Unreleased
+
+### Added
+
+- Run GPT-2, dense Llama and dense Qwen models on a CPU. Load weights from
+  a single safetensors file, inspect them, score next tokens or generate IDs.
+- Encode, decode and generate text with supported GPT-2 and Qwen tokenizers.
+- Use greedy decoding or sample with temperature, top-p and random values
+  you supply on stdin. Each layer caches keys and values during generation.
+- Measure load time, first-prompt latency and decode speed with `bench`.
+  Large BF16 projections support multiple threads and optional lossless
+  packing on compatible AVX-512 CPUs.
+- Check the installed version with `ekroe --version` or `ekroe -V`.
+
+### Changed
+
+- Renamed Tinfer to Ekroe. Use `ekroe` for the CLI and Cargo package.
+  In existing scripts, replace the `TINFER_` prefix with `EKROE_` for
+  `THREADS`, `PACK_BF16` and `MAX_DECODE_BYTES`.

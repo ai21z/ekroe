@@ -19,6 +19,21 @@ Ekroe implements both forward passes in Rust. It uses `serde` and
 See [Configuration](configuration.md#how-ekroe-selects-a-model) for
 architecture detection, optional fields and output weight selection.
 
+## Adding a model
+
+Compare the checkpoint's tensor names, shapes and attention rules with
+the table above and the [configuration rules](configuration.md#how-ekroe-selects-a-model).
+If the math matches an existing forward pass, reuse it. For a new
+architecture, add a `ModelConfig` variant, implement `Model` and load it
+in `load_model`. Use the shared generation loop in `model.rs` and the
+sampling functions in `sampling.rs` for either approach.
+
+Add a tiny fixture and a test that rejects an unsupported setting.
+Compare prompt logits and greedy IDs with a [reference](validation.md#reference-checks).
+Check each cached step against a full forward pass. Repeat with a new
+prompt on the same model to catch stale cache entries. Check the tokenizer
+separately before enabling `generate-text`.
+
 ## From text to IDs
 
 Ekroe reads the vocabulary and ranked byte-pair encoding (BPE) merges
