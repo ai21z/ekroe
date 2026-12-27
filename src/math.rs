@@ -130,17 +130,17 @@ pub fn projection_stats() -> (usize, bool) {
 impl ProjectionPool {
     fn new() -> Result<Self> {
         #[cfg(target_arch = "x86_64")]
-        let pack = std::env::var_os("TINFER_PACK_BF16").as_deref() == Some("1".as_ref())
+        let pack = std::env::var_os("EKROE_PACK_BF16").as_deref() == Some("1".as_ref())
             && crate::packed::supported();
         #[cfg(not(target_arch = "x86_64"))]
         let pack = false;
         let available = thread::available_parallelism().map_or(1, usize::from);
-        let count = match std::env::var_os("TINFER_THREADS") {
+        let count = match std::env::var_os("EKROE_THREADS") {
             Some(s) => s
                 .to_str()
                 .and_then(|v| v.parse::<usize>().ok())
                 .filter(|v| (1..=8).contains(v))
-                .context("TINFER_THREADS must be between 1 and 8")?,
+                .context("EKROE_THREADS must be between 1 and 8")?,
             None if pack => 4,
             None => 2,
         };

@@ -1,6 +1,6 @@
 # Architecture
 
-Tinfer implements both forward passes in Rust. It uses `serde` and
+Ekroe implements both forward passes in Rust. It uses `serde` and
 `serde_json` for JSON, `anyhow` for errors and `bytemuck` for zero-copy
 `f32` views.
 
@@ -16,12 +16,12 @@ Tinfer implements both forward passes in Rust. It uses `serde` and
 | Output head | `wte` rows | `lm_head.weight`, or `model.embed_tokens.weight` when tied |
 | Tensor names | `wte.weight`, `wpe.weight`, `h.{i}.*`, `ln_f.*` | `model.embed_tokens.weight`, `model.layers.{i}.*`, `model.norm.weight` |
 
-See [Configuration](configuration.md#how-tinfer-selects-a-model) for
+See [Configuration](configuration.md#how-ekroe-selects-a-model) for
 architecture detection, optional fields and output weight selection.
 
 ## From text to IDs
 
-Tinfer reads the vocabulary and ranked byte-pair encoding (BPE) merges
+Ekroe reads the vocabulary and ranked byte-pair encoding (BPE) merges
 from `tokenizer.json`. Before it merges any bytes, it looks for added
 tokens in two passes. Each pass takes the earliest match. If several
 tokens start at the same position, the longest wins.
@@ -37,23 +37,23 @@ first pass finds the special marker `ha!`, it resumes searching after
 the marker and skips the ordinary added token `a!` inside it. The second
 pass can still match `a!` if it belongs to that pass.
 
-Tinfer splits off leading ASCII words, contractions and digits directly.
+Ekroe splits off leading ASCII words, contractions and digits directly.
 When it can't determine the next boundary, `fancy-regex` splits the rest
 of the text using the checkpoint's pattern.
 
-Each chunk starts with one ID per UTF-8 byte. Tinfer merges the adjacent
+Each chunk starts with one ID per UTF-8 byte. Ekroe merges the adjacent
 pair with the highest priority in the merge list, breaking ties from
 left to right. The vocabulary supplies the new ID. Merges stop at chunk
 boundaries. For example, Qwen splits `11` into two digits before merging,
 while GPT-2 can encode it as one token.
 
 A single byte needs no merge. Two bytes need one lookup. For chunks of
-3 to 32 bytes, Tinfer keeps the IDs and merge ranks on the stack.
+3 to 32 bytes, Ekroe keeps the IDs and merge ranks on the stack.
 Longer chunks use a priority queue ordered by rank, then position.
-After a merge, only the neighboring pairs need new ranks. Tinfer skips
+After a merge, only the neighboring pairs need new ranks. Ekroe skips
 stale entries when they reach the front of the queue.
 
-If a long chunk repeats the same byte, Tinfer looks up its ID once.
+If a long chunk repeats the same byte, Ekroe looks up its ID once.
 It can merge identical pairs in rounds until a new pair takes priority
 or a round leaves an unpaired token.
 
@@ -77,27 +77,27 @@ to its token embeddings. Llama and Qwen apply rotary position embeddings
 (RoPE) inside attention.
 
 Each block normalizes its input before attention and again before the MLP.
-Both operations have a residual connection. After the last block, Tinfer
+Both operations have a residual connection. After the last block, Ekroe
 normalizes the final row and takes its dot product with each row of the
 output head. Each result is the logit for one token in the vocabulary.
 
 ### Projections and positions
 
 GPT-2 stores Conv1D weights in `[in, out]` order, transposed relative to
-`nn.Linear`. Tinfer computes `x @ W + b` directly in that layout.
+`nn.Linear`. Ekroe computes `x @ W + b` directly in that layout.
 
 Llama and Qwen use the `nn.Linear` layout, `[out, in]`. The
 `linear_transposed` function computes a vectorized dot product with each
 weight row. RoPE pairs the first half of each head with the second half
 and rotates each pair using `inv_freq[i] = rope_theta^(-2i/head_dim)`.
-The rotation angle at position `p` is `p * inv_freq[i]`. Tinfer computes
+The rotation angle at position `p` is `p * inv_freq[i]`. Ekroe computes
 these rotations once per position and reuses them across heads and layers.
 Qwen3 can also apply RMSNorm to each query and key head before rotation.
 
 ### Attention and cached decoding
 
 Each layer appends the current key and value before computing attention.
-A token can attend to itself and earlier tokens. Tinfer scales each
+A token can attend to itself and earlier tokens. Ekroe scales each
 query-key dot product by `1 / sqrt(head_dim)`, applies softmax and uses
 the resulting weights to sum the values.
 
@@ -124,7 +124,7 @@ For sampling, each token gets a weight of `exp((logit - max_logit) / temperature
 in `f64`. At high temperatures, different logits can round to the same
 weight. Ranking tokens by logit keeps the higher score first.
 
-Starting with the highest logit, Tinfer keeps tokens until their share
+Starting with the highest logit, Ekroe keeps tokens until their share
 of the total weight reaches `top_p`. It reads a random value `r` from
 stdin and picks the first token whose cumulative weight exceeds
 `r * kept_mass`. Summing in `f64` reduces rounding error when many
@@ -132,46 +132,46 @@ tokens have the same weight.
 
 ## Loading a checkpoint
 
-Before decoding any tensor, Tinfer checks the safetensors header. It rejects
+Before decoding any tensor, Ekroe checks the safetensors header. It rejects
 duplicate names or descriptor fields, duplicate metadata keys, non-string
 metadata, overlapping ranges, gaps, trailing bytes and mismatches between
 shape and data length.
 
-Tinfer loads the file into a shared byte buffer and uses aligned `F32`
+Ekroe loads the file into a shared byte buffer and uses aligned `F32`
 tensors and `BF16` matrices in place. Each BF16 weight occupies two bytes.
-Even at an unaligned offset, Tinfer reads the pair in little-endian order
+Even at an unaligned offset, Ekroe reads the pair in little-endian order
 and converts it to `f32` as needed. An embedding lookup expands only the
-requested row. At load time, Tinfer copies misaligned `F32` tensors and
+requested row. At load time, Ekroe copies misaligned `F32` tensors and
 expands `F16` tensors and non-matrix `BF16` tensors.
 
-Tinfer keeps the raw bytes of `I32` tensors so `inspect` can display exact
+Ekroe keeps the raw bytes of `I32` tensors so `inspect` can display exact
 integers. It converts them to `f32` only when inference reads them. If a
 non-empty aligned `F32` tensor or `BF16` matrix already needs the file buffer,
-`I32` tensors share it. Otherwise Tinfer copies the integers and releases
+`I32` tensors share it. Otherwise Ekroe copies the integers and releases
 the file buffer after loading. For I32-only checkpoints, peak memory use
 includes both copies. Empty tensors never keep the buffer alive.
 
 ## CPU execution
 
 The `dot` kernel uses eight accumulators so the compiler can vectorize it.
-On x86-64, Tinfer checks for AVX2 at runtime and uses it for BF16 row
+On x86-64, Ekroe checks for AVX2 at runtime and uses it for BF16 row
 dot products when available. The portable path uses the same accumulation
 order. Both paths multiply and sum in `f32`.
 
 For BF16 projections with at least 128 output rows and 1,048,576 weights,
-Tinfer can split rows between the decoding thread and reusable workers.
-Each thread computes complete rows. Tinfer joins the results in order and
+Ekroe can split rows between the decoding thread and reusable workers.
+Each thread computes complete rows. Ekroe joins the results in order and
 computes missing rows locally if a worker fails.
 
 The [optional AVX-512 path](configuration.md#benchmark-settings) caches a
 second copy of eligible matrices in 8×8 tiles. Both dimensions must be
 multiples of eight. Each tile keeps all 64 low bytes. If all the high
-bytes appear in a 16-entry lookup table, Tinfer stores two indices per
+bytes appear in a 16-entry lookup table, Ekroe stores two indices per
 byte, bringing the tile down to 96 bytes. Otherwise it keeps all 128 bytes.
 Both layouts preserve every BF16 bit. The kernel processes eight rows at
 once and preserves the order of operations within each row.
 
-Tinfer validates the output head once per scoring pass and reads contiguous
+Ekroe validates the output head once per scoring pass and reads contiguous
 rows. Attention reuses a single score buffer and normalizes it in place.
 Qwen q/k RMSNorm also updates each head in place.
 Sampling checks for non-finite logits while finding the maximum and keeps

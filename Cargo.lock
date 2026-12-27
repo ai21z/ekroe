@@ -39,6 +39,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
 
 [[package]]
+name = "ekroe"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "fancy-regex",
+ "serde",
+ "serde_json",
+ "unicode-normalization-alignments",
+]
+
+[[package]]
 name = "fancy-regex"
 version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -154,18 +166,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
-]
-
-[[package]]
-name = "tinfer"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bytemuck",
- "fancy-regex",
- "serde",
- "serde_json",
- "unicode-normalization-alignments",
 ]
 
 [[package]]

@@ -16,7 +16,7 @@ cargo run --release -- generate-text /tmp/gpt2 'The capital of France is' sample
 ```
 
 For Llama and Qwen, choose a dense checkpoint with a single
-`model.safetensors` file. If you use Llama or a tokenizer Tinfer doesn't
+`model.safetensors` file. If you use Llama or a tokenizer Ekroe doesn't
 support, encode the prompt with the checkpoint's own tokenizer. Save the
 IDs as a JSON array in `ids.json` and run [`generate`](../README.md#quick-start).
 
@@ -35,11 +35,11 @@ IDs as a JSON array in `ids.json` and run [`generate`](../README.md#quick-start)
 | `generate` | `<model.safetensors> <config.json> <ids.json> <tokens.json>` | generated token IDs |
 | `bench` | `<model.safetensors> <config.json> <ids.json> <steps>` | loading and first-prompt times, six decode rates and their median |
 
-Run `tinfer -h` or `tinfer --help` to list the commands. Only `embed`,
+Run `ekroe -h` or `ekroe --help` to list the commands. Only `embed`,
 `attn` and `block` require GPT-2. Layer numbers start at zero.
 
 For `attn` and `block`, `input.json` is an array of rows, one per position.
-Tinfer uses a buffered reader and checks each row against `n_embd` as it
+Ekroe uses a buffered reader and checks each row against `n_embd` as it
 arrives. For non-finite inputs or outputs, the layer commands report the
 row and column. The `inspect` command labels non-finite values in the
 checkpoint so the result stays valid JSON.
@@ -59,21 +59,21 @@ cargo run --release -- decode /tmp/gpt2/tokenizer.json /tmp/gpt2/ids.json
 `generate-text` reads `model.safetensors`, `config.json` and `tokenizer.json`
 from the directory you supply. It uses the same [generation settings](#generation-settings)
 and random numbers from stdin as `generate`. If the checkpoint has extra
-output rows, Tinfer skips any ID the tokenizer can't decode.
+output rows, Ekroe skips any ID the tokenizer can't decode.
 
-Tinfer uses the prompt as written. If your model needs a chat template
+Ekroe uses the prompt as written. If your model needs a chat template
 or a start token, include it in the prompt. Generation continues for
 `count` tokens even if the model emits an end token. If the last token
 ends partway through a UTF-8 character, the output ends with `�`.
 
 By default, `encode` and `generate-text` recognize special markers such as
 `<|endoftext|>`. If you want to quote a marker in a prompt, append
-`--literal-specials` to the command. Tinfer then treats added tokens marked
+`--literal-specials` to the command. Ekroe then treats added tokens marked
 `special: true` as ordinary text. Decoding always keeps special tokens.
 
 `decode` and `generate-text` allow up to 16 MiB of decoded text by default.
-Set `TINFER_MAX_DECODE_BYTES` to a positive integer to change the limit.
-Tinfer counts UTF-8 bytes after replacing invalid sequences and before
+Set `EKROE_MAX_DECODE_BYTES` to a positive integer to change the limit.
+Ekroe counts UTF-8 bytes after replacing invalid sequences and before
 escaping the text for JSON. If the output is too large, neither command
 prints partial text.
 
@@ -81,15 +81,15 @@ Each token needs at least one byte, so `generate-text` rejects a `count`
 above the byte limit before reading stdin. After each token, it checks
 whether the remaining tokens can still fit and stops if they can't.
 
-Tinfer supports GPT-2 and Qwen byte-level BPE tokenizers with contiguous
+Ekroe supports GPT-2 and Qwen byte-level BPE tokenizers with contiguous
 IDs starting at zero. Qwen normalizes ordinary text to Unicode NFC.
-Tinfer rejects duplicate symbols, conflicting IDs, unsupported splitting
+Ekroe rejects duplicate symbols, conflicting IDs, unsupported splitting
 rules, padding and truncation.
 
 ## Benchmark settings
 
 `bench` runs one warm-up and six timed trials using greedy decoding.
-Tinfer processes the same prompt before starting the timer for each
+Ekroe processes the same prompt before starting the timer for each
 trial. Choose a positive step count that fits in the model's context
 window along with the prompt. See [CPU benchmarks](benchmarks.md) for
 examples.
@@ -97,12 +97,12 @@ examples.
 Two optional environment variables control large BF16 projections for
 `logits`, `generate` and `bench`.
 
-- `TINFER_PACK_BF16=1` enables lossless packing on x86-64 CPUs with
+- `EKROE_PACK_BF16=1` enables lossless packing on x86-64 CPUs with
   AVX-512F and AVX-512DQ. The first prompt takes longer and uses more RAM.
-  Leave it off for short requests. On other CPUs, Tinfer skips packing.
-- `TINFER_THREADS` sets the maximum number of threads from 1 through 8,
+  Leave it off for short requests. On other CPUs, Ekroe skips packing.
+- `EKROE_THREADS` sets the maximum number of threads from 1 through 8,
   including the calling thread. The default is two threads, or four with
-  packing enabled on a supported CPU. Tinfer also limits the thread count
+  packing enabled on a supported CPU. Ekroe also limits the thread count
   to the number of logical processors available to the process.
 
 The `threads` field tells you how many threads computed the last large
@@ -114,7 +114,7 @@ projection. Small models may report one thread and
 Supply at least one token in `ids.json`. Every ID must be in the model's
 vocabulary. Both samples use `[1, 2, 3]`.
 
-Use a single JSON object in `tokens.json`. Tinfer rejects unknown or
+Use a single JSON object in `tokens.json`. Ekroe rejects unknown or
 repeated fields.
 
 - `{"count": 4}` generates four tokens greedily.
@@ -128,11 +128,11 @@ To repeat a run, use the same model, prompt, settings and random numbers.
 For a positive `count`, the prompt length plus `count - 1` must fit within
 the model's position limit. The final token needs no further forward pass.
 
-## How Tinfer selects a model
+## How Ekroe selects a model
 
-Tinfer checks `model_type` in `config.json` first. It accepts `gpt2`, `llama`,
+Ekroe checks `model_type` in `config.json` first. It accepts `gpt2`, `llama`,
 `qwen`, `qwen2`, `qwen2_5`, `qwen2.5` and `qwen3`. If the field is absent,
-Tinfer checks for `n_embd` first (GPT-2) and then `hidden_size` (Llama or Qwen).
+Ekroe checks for `n_embd` first (GPT-2) and then `hidden_size` (Llama or Qwen).
 It rejects unknown model types, Mistral and mixture-of-experts configs.
 Keys must be unique at the top level and within each RoPE object.
 The configured layer count must match the checkpoint.
@@ -143,7 +143,7 @@ Set `n_embd`, `n_head` and `n_layer`. The embedding width must be positive
 and divisible by the number of heads. If you include `n_positions` or
 `vocab_size`, they must match the corresponding embedding tables.
 
-Tinfer uses tanh GELU (`gelu_new` or `gelu_pytorch_tanh`), LayerNorm
+Ekroe uses tanh GELU (`gelu_new` or `gelu_pytorch_tanh`), LayerNorm
 with epsilon `1e-5`, scaled self-attention and tied output weights.
 It rejects settings that change these choices, including inverse layer
 scaling, upcast attention and cross-attention.
@@ -169,28 +169,28 @@ checkpoints must include them in every layer or omit them entirely.
 
 ### Output weights
 
-By default, Tinfer uses `lm_head.weight` if present and falls back to
-`model.embed_tokens.weight`. With `tie_word_embeddings: true`, Tinfer
+By default, Ekroe uses `lm_head.weight` if present and falls back to
+`model.embed_tokens.weight`. With `tie_word_embeddings: true`, Ekroe
 always uses the embeddings. With `tie_word_embeddings: false`, the
 checkpoint must include `lm_head.weight`.
 
 ### Rotary embeddings
 
-Tinfer supports default RoPE with `rope_theta` set to `10000` unless overridden.
+Ekroe supports default RoPE with `rope_theta` set to `10000` unless overridden.
 You can set it at the top level, in `rope_parameters` or in `rope_scaling`.
-If you set it more than once, the values must agree. Tinfer rejects
+If you set it more than once, the values must agree. Ekroe rejects
 unknown RoPE settings, conflicting type aliases and non-default variants.
 
 Only `1.0` is valid for `partial_rotary_factor` in any of those locations.
-Tinfer uses exact JSON float round-tripping and checks the factor and
+Ekroe uses exact JSON float round-tripping and checks the factor and
 `rope_theta` in `f64` before narrowing to `f32`. A value just below `1.0`
 could otherwise round up and pass the check.
 
 ### Sliding windows
 
-Tinfer only implements full attention. For Qwen, `use_sliding_window: true`
+Ekroe only implements full attention. For Qwen, `use_sliding_window: true`
 is valid only if `layer_types` explicitly lists `full_attention` for every
-layer. Tinfer rejects `sliding_attention` layers.
+layer. Ekroe rejects `sliding_attention` layers.
 
 Even when sliding windows are off, a supplied `sliding_window` must be a
 non-negative integer and `layer_types` must have one entry per layer

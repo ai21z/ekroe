@@ -267,12 +267,12 @@ fn generate_ids(
 
 fn load_decoder(path: &str) -> Result<Tokenizer> {
     let mut tokenizer = Tokenizer::load(path)?;
-    if let Some(value) = env::var_os("TINFER_MAX_DECODE_BYTES") {
+    if let Some(value) = env::var_os("EKROE_MAX_DECODE_BYTES") {
         tokenizer.max_decode_bytes = value
             .to_str()
             .and_then(|s| s.parse().ok())
             .filter(|&n| n > 0)
-            .context("TINFER_MAX_DECODE_BYTES must be a positive integer")?;
+            .context("EKROE_MAX_DECODE_BYTES must be a positive integer")?;
     }
     Ok(tokenizer)
 }
@@ -376,7 +376,7 @@ fn bench(model_path: &str, config_path: &str, ids_path: &str, steps: &str) -> Re
     .to_string())
 }
 
-const USAGE: &str = "usage: tinfer <command> [arguments]
+const USAGE: &str = "usage: ekroe <command> [arguments]
 
   inspect <model.safetensors>
   embed <model.safetensors> <ids.json>

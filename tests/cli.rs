@@ -43,14 +43,14 @@ fn sample(name: &str) -> String {
 }
 
 fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_tinfer"))
+    Command::new(env!("CARGO_BIN_EXE_ekroe"))
         .args(args)
         .output()
         .expect("running the engine binary")
 }
 
 fn run_with_stdin(args: &[&str], input: &str) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tinfer"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ekroe"))
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -76,7 +76,7 @@ fn stderr(output: &Output) -> String {
 
 fn temp_file(name: &str, contents: &str) -> String {
     let path: PathBuf =
-        std::env::temp_dir().join(format!("tinfer-cli-{}-{name}.json", std::process::id()));
+        std::env::temp_dir().join(format!("ekroe-cli-{}-{name}.json", std::process::id()));
     fs::write(&path, contents).expect("writing temp file");
     path.to_str().expect("temp path is UTF-8").to_string()
 }
@@ -108,7 +108,7 @@ fn text_commands_match_sample_ids_and_return_only_the_continuation() {
 
 #[test]
 fn text_commands_can_treat_special_markers_as_ordinary_text() {
-    let dir = std::env::temp_dir().join(format!("tinfer-literal-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("ekroe-literal-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     for file in ["config.json", "model.safetensors"] {
         fs::copy(sample(file), dir.join(file)).unwrap();
@@ -143,9 +143,9 @@ fn text_commands_can_treat_special_markers_as_ordinary_text() {
 #[test]
 fn decode_limit_applies_to_both_text_outputs_before_json_escaping() {
     let run_limited = |args: &[&str], limit: &str| {
-        Command::new(env!("CARGO_BIN_EXE_tinfer"))
+        Command::new(env!("CARGO_BIN_EXE_ekroe"))
             .args(args)
-            .env("TINFER_MAX_DECODE_BYTES", limit)
+            .env("EKROE_MAX_DECODE_BYTES", limit)
             .output()
             .unwrap()
     };
@@ -178,7 +178,7 @@ fn decode_limit_applies_to_both_text_outputs_before_json_escaping() {
     for limit in ["", "0", "-1", "huge", "18446744073709551616"] {
         let output = run_limited(&args, limit);
         assert!(!output.status.success());
-        assert!(stderr(&output).contains("TINFER_MAX_DECODE_BYTES"));
+        assert!(stderr(&output).contains("EKROE_MAX_DECODE_BYTES"));
     }
     fs::remove_file(sampled).unwrap();
     fs::remove_file(ids).unwrap();
@@ -200,7 +200,7 @@ fn text_sampling_preserves_special_tokens_and_uses_stdin() {
 
 #[test]
 fn text_sampling_excludes_padded_rows_but_id_sampling_keeps_them() {
-    let dir = std::env::temp_dir().join(format!("tinfer-padded-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("ekroe-padded-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     for file in ["config.json", "model.safetensors"] {
         fs::copy(sample(&format!("llama/{file}")), dir.join(file)).unwrap();
@@ -608,7 +608,7 @@ fn help_flag_prints_usage() {
     for flag in ["-h", "--help"] {
         let output = run(&[flag]);
         assert!(output.status.success());
-        assert!(stdout(&output).starts_with("usage: tinfer "));
+        assert!(stdout(&output).starts_with("usage: ekroe "));
     }
 }
 
@@ -629,7 +629,7 @@ fn rejects_trailing_arguments_before_opening_files() {
         let out = run(&args);
         assert_eq!(out.status.code(), Some(1));
         assert!(
-            stderr(&out).contains("usage:"),
+            stderr(&out).contains("usage: ekroe "),
             "{command}: {}",
             stderr(&out)
         );
@@ -639,7 +639,7 @@ fn rejects_trailing_arguments_before_opening_files() {
 #[test]
 fn closed_stdout_is_a_regular_io_error() {
     let tokens = temp_file("pipe", r#"{"count":1,"temperature":1}"#);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tinfer"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ekroe"))
         .args([
             "generate",
             &sample("model.safetensors"),
@@ -672,7 +672,7 @@ fn rejects_non_unicode_arguments_without_panicking() {
     let invalid = std::ffi::OsString::from_vec(vec![0xff]);
     #[cfg(windows)]
     let invalid = std::ffi::OsString::from_wide(&[0xd800]);
-    let out = Command::new(env!("CARGO_BIN_EXE_tinfer"))
+    let out = Command::new(env!("CARGO_BIN_EXE_ekroe"))
         .arg(invalid)
         .output()
         .unwrap();

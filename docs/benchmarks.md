@@ -29,7 +29,7 @@ the same IDs at each length.
   32 incremental steps and an FP32 KV cache.
 
 `bench` loads the checkpoint once, runs one warm-up and reports the
-median of six timed trials. Before each trial, Tinfer resets the cache
+median of six timed trials. Before each trial, Ekroe resets the cache
 and processes the prompt. The timer covers token selection and the
 calculation of the next logits at each step. The first prompt includes
 worker setup and any packing. The CLI reports file loading separately.
@@ -52,7 +52,7 @@ An earlier AVX-512 version processed two rows at a time without packing.
 It reached about 31 tokens/s on two threads. Adding threads to the original
 layout gave inconsistent results. Packing weights into
 [lossless tiles](architecture.md#cpu-execution) reduced the number of bytes
-Tinfer had to read at each step.
+Ekroe had to read at each step.
 
 ### Four-thread comparison with llama.cpp
 
@@ -63,8 +63,8 @@ including model loading.
 
 | Engine | Median tokens/s | Range | Peak RAM |
 | --- | ---: | ---: | ---: |
-| Tinfer, packing off | 35.86 | 28.41–38.86 | 1,453 MiB |
-| Tinfer, packing on | 50.24 | 36.93–53.87 | 2,327 MiB |
+| Ekroe, packing off | 35.86 | 28.41–38.86 | 1,453 MiB |
+| Ekroe, packing on | 50.24 | 36.93–53.87 | 2,327 MiB |
 | llama.cpp, BF16 GGUF | 35.72 | 34.75–38.96 | 1,325 MiB |
 
 The comparison used [llama.cpp b13721](https://github.com/ggml-org/llama.cpp/releases/tag/b13721)
@@ -74,10 +74,10 @@ driver used `llama_decode` and greedy argmax. The comparison checked all 310 act
 tensors in the [BF16 GGUF](https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/tree/50968a4468ef4233ed78cd7c3de230dd1d61a56b)
 against the safetensors checkpoint. Qwen3 ties its output to the token
 embeddings. All three configurations generated the same 32 IDs.
-Tinfer's packed and unpacked logits also matched bit for bit at every step.
+Ekroe's packed and unpacked logits also matched bit for bit at every step.
 
 These runs used short contexts on one desktop CPU with other programs
-running. Results varied with system load. Packed Tinfer's median was
+running. Results varied with system load. Packed Ekroe's median was
 49.78 tokens/s when alternating runs with the previous two-thread build.
 Repeating the PowerShell example below gave 39.18 tokens/s with packing
 off and 48.61 with packing on.
@@ -97,13 +97,13 @@ same thread count.
 $model = 'C:\models\Qwen3-0.6B'
 $ids = New-TemporaryFile
 '[125, 41, 756, 88]' | Set-Content -LiteralPath $ids.FullName -Encoding ascii
-$env:TINFER_THREADS = '4'
+$env:EKROE_THREADS = '4'
 foreach ($mode in '0', '1') {
-    $env:TINFER_PACK_BF16 = $mode
-    ./target/release/tinfer.exe bench "$model/model.safetensors" "$model/config.json" $ids.FullName 32
+    $env:EKROE_PACK_BF16 = $mode
+    ./target/release/ekroe.exe bench "$model/model.safetensors" "$model/config.json" $ids.FullName 32
 }
 Remove-Item -LiteralPath $ids.FullName
-Remove-Item Env:TINFER_THREADS, Env:TINFER_PACK_BF16
+Remove-Item Env:EKROE_THREADS, Env:EKROE_PACK_BF16
 ```
 
 **Linux or macOS**
@@ -113,13 +113,13 @@ model="$HOME/models/Qwen3-0.6B"
 ids=$(mktemp)
 printf '%s\n' '[125, 41, 756, 88]' > "$ids"
 for mode in 0 1; do
-  TINFER_THREADS=4 TINFER_PACK_BF16=$mode ./target/release/tinfer bench \
+  EKROE_THREADS=4 EKROE_PACK_BF16=$mode ./target/release/ekroe bench \
     "$model/model.safetensors" "$model/config.json" "$ids" 32
 done
 rm "$ids"
 ```
 
-Check `packed_bf16` and `threads` in the JSON to see what Tinfer used.
+Check `packed_bf16` and `threads` in the JSON to see what Ekroe used.
 Packing requires x86-64 with AVX-512F and AVX-512DQ. If both runs report
 `false`, you can still compare thread counts on the regular path.
 
@@ -198,7 +198,7 @@ improve performance.
 
 ## Memory use
 
-Tinfer can read aligned `F32` tensors directly from the file buffer.
+Ekroe can read aligned `F32` tensors directly from the file buffer.
 On the 497.77 MB synthetic GPT-2 checkpoint, this reduced peak RAM from
 about 954 MB to 488 MiB (about 512 MB). That's **about 46% less RAM**.
 This comparison measures the effect of reading weights in place, separate
@@ -206,11 +206,11 @@ from the timing comparison above.
 
 Qwen3-0.6B previously needed space for the file and a four-byte copy of
 every two-byte weight during loading. Keeping BF16 matrices in the file
-buffer reduced peak RAM by 66%. Tinfer still expands `F16` weights during
+buffer reduced peak RAM by 66%. Ekroe still expands `F16` weights during
 loading, so those checkpoints can need roughly three times the payload size.
 
 See [Loading a checkpoint](architecture.md#loading-a-checkpoint) for the
-rules that determine when Tinfer keeps the file buffer.
+rules that determine when Ekroe keeps the file buffer.
 
 ## Tokenizer
 
@@ -243,7 +243,7 @@ encoding.
 The short prompts cover English, Greek, contractions and a special marker.
 Longer inputs include prose, multilingual text and `src/sampling.rs`.
 Two stress tests use long chunks. One uses a fixed sequence of random
-letters. The other repeats a single letter, which lets Tinfer reuse the
+letters. The other repeats a single letter, which lets Ekroe reuse the
 same merge across a whole round.
 
 ### Before and after
@@ -275,7 +275,7 @@ GPT-2 prose took about 7% longer overall, though the faster version
 varied from run to run. The largest gains came from long chunks with
 many distinct merges. On 8,192 random letters, Hugging Face's Rust
 `encode_fast` took 1.556 ms for Qwen3 and 1.267 ms for GPT-2. Its output
-includes more metadata than Tinfer's IDs.
+includes more metadata than Ekroe's IDs.
 
 For a single CLI call with a short prompt, loading the tokenizer still
 takes far longer than encoding the prompt. The model's tokens-per-second

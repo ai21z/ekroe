@@ -1,5 +1,5 @@
 [package]
-name = "tinfer"
+name = "ekroe"
 version = "0.1.0"
 authors = ["Vissarion Zounarakis"]
 edition = "2024"

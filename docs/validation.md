@@ -2,13 +2,13 @@
 
 ## Local checks
 
-Tinfer requires Rust 1.101.0 or newer. The repository's `rust-toolchain.toml`
+Ekroe requires Rust 1.101.0 or newer. The repository's `rust-toolchain.toml`
 pins 1.101.0 and includes `rustfmt` and `clippy`. CI tests 1.101.0 and
 also runs on the latest stable release when the versions differ.
 
 ```sh
 cargo build --release
-./target/release/tinfer --help
+./target/release/ekroe --help
 cargo test
 ```
 
@@ -52,19 +52,19 @@ For the generated IDs, see the [quick start](../README.md#quick-start).
 
 ### Tokenizers
 
-Tinfer matched Hugging Face `tokenizers` 0.22.2 exactly on 45 encoding
+Ekroe matched Hugging Face `tokenizers` 0.22.2 exactly on 45 encoding
 and 9 decoding cases per checkpoint. Both implementations used the
 same `tokenizer.json` files for `openai-community/gpt2`, `Qwen/Qwen2.5-0.5B`
 and `Qwen/Qwen3-0.6B`. Both kept special tokens when decoding.
 
 The inputs included whitespace, decomposed accents, emoji, special
-tokens and multilingual text. Tinfer switches merge algorithms above
+tokens and multilingual text. Ekroe switches merge algorithms above
 32 bytes, so the checks included 31-, 32- and 33-byte chunks as well as
 uninterrupted runs of up to 8,192 bytes.
 
 Five more prompts per checkpoint contained special markers. Each ran
 once with the defaults and once with `--literal-specials`. For the second
-run, Tinfer matched Hugging Face with `encode_special_tokens = true`.
+run, Ekroe matched Hugging Face with `encode_special_tokens = true`.
 Separate fixtures checked overlapping added tokens, NFC matching and
 ByteLevel decoding when a character spans several added tokens.
 
@@ -80,7 +80,7 @@ IDs, so recheck both against the reference before upgrading the
 normalization dependency.
 
 On Qwen3-0.6B, a separate check used Hugging Face to encode the prompt
-and decode the output of Tinfer's ID-based `generate`. The eight-token
+and decode the output of Ekroe's ID-based `generate`. The eight-token
 continuations matched `generate-text` for two greedy prompts and one
 sampled Greek prompt using the same random numbers.
 
@@ -94,7 +94,7 @@ The CLI test reproduces this case with 12 rows and an 11-token vocabulary.
 ### Forward passes
 
 An independent NumPy implementation ran the Llama/Qwen forward pass
-in float64. The largest absolute difference from Tinfer's logits on
+in float64. The largest absolute difference from Ekroe's logits on
 `sample/llama/` was about `2e-6`.
 
 The pretrained checkpoint comparisons ran outside the repository,
@@ -107,7 +107,7 @@ separately from `cargo test`. The reference used Hugging Face Transformers
 | `Qwen/Qwen3-0.6B` | `BF16`, 311 tensors | 1, 8, 33, 129 | `3.4e-5` to `6.3e-5` | `3.8e-6` |
 | `Qwen/Qwen2.5-0.5B` | `BF16`, 290 tensors | 1, 8, 33 | `9.2e-5` to `2.67e-4` | `2.2e-5` |
 
-For every prompt, Tinfer and the reference picked the same top-1 token
+For every prompt, Ekroe and the reference picked the same top-1 token
 and the same top-5 set (5/5 overlap). Greedy generation matched token
 for token. The GPT-2 runs generated 8 tokens for the 1-, 8- and 33-token
 prompts and 4 for the 129-token prompt. GPT-2's `embed` output matched
