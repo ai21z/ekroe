@@ -6,6 +6,8 @@ which parts of the CLI are public.
 
 ## Unreleased
 
+## 0.1.0 - 2026-12-28
+
 ### Added
 
 - Run GPT-2, dense Llama and dense Qwen models on a CPU. Load weights from
