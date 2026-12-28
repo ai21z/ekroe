@@ -47,6 +47,22 @@ Both generation commands print only the new tokens. Set the length with
 `count` in `tokens.json`. For arbitrary prompts, use a
 [pretrained checkpoint](docs/configuration.md#using-a-pretrained-checkpoint).
 
+## Experiments
+
+### [01 - The invisible space](docs/experiments/01-the-invisible-space.md)
+
+What's the difference between Athens and 100 years? One space, apparently.
+I asked Qwen3-0.6B to finish the same sentence twice. On the second run
+I removed the last space, marked here with `␠`.
+
+| Prompt | Model output |
+| --- | --- |
+| `The Capital of Greece is␠` | `"100 years"` |
+| `The Capital of Greece is` | `" Athens. The capital"` |
+
+[Reproduce both runs](docs/experiments/01-the-invisible-space.md#reproduce-it)
+or [compare speed and RAM with four threads](docs/benchmarks.md#four-thread-comparison-with-llamacpp).
+
 ## Commands
 
 | Command | What it returns | Models |
@@ -79,15 +95,23 @@ set a temperature and supply one random number per token on stdin.
 
 ## CPU performance
 
-With lossless BF16 packing, pretrained Qwen3-0.6B generated **50.66 tokens/second**
-on an AMD Ryzen 9 9900X after processing the prompt. Packing used about
-875 MiB more RAM and slowed down the first prompt, so the default can
-finish short requests sooner.
+The [notebook benchmark](docs/benchmarks.md#four-thread-comparison-with-llamacpp)
+ran Qwen3-0.6B on an AMD Ryzen 9 9900X under Windows. With **four threads**
+in both configurations, BF16 packing raised median decoding speed from
+35.86 to 50.24 tokens/s and peak RAM by 874 MiB. Decode rates exclude
+model loading and prompt processing.
+
+The table below compares Ekroe's defaults on the same machine. The thread
+count changes with packing, so this comparison can't isolate the effect
+of packing alone.
 
 | Qwen3-0.6B | Median tokens/second | First prompt |
 | --- | ---: | ---: |
-| Default, two threads | 32.77 | 91 ms |
-| Packed BF16, four threads | 50.66 | 536 ms |
+| Packing off, two threads | 32.77 | 91 ms |
+| Packing on, four threads | 50.66 | 536 ms |
+
+Packing takes time on the first prompt, so short requests can finish
+sooner with packing off.
 
 Set `EKROE_PACK_BF16=1` on a supported AVX-512 CPU to try packing.
 The [benchmark guide](docs/benchmarks.md) shows how to compare thread
