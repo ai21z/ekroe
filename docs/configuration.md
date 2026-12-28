@@ -27,6 +27,7 @@ IDs as a JSON array in `ids.json` and run [`generate`](../README.md#quick-start)
 | `encode` | `<tokenizer.json> <text> [--literal-specials]` | JSON array of token IDs |
 | `decode` | `<tokenizer.json> <ids.json>` | decoded JSON string |
 | `generate-text` | `<model-dir> <prompt> <tokens.json> [--literal-specials]` | generated text only, as a JSON string |
+| [`run`](#successive-requests) | `<model-dir>` | one JSON reply per input line |
 | `inspect` | `<model.safetensors>` | name, dtype, shape, and first values of every tensor (non-finite values appear as `"NaN"`, `"+Inf"`, `"-Inf"`) |
 | `embed` | `<model.safetensors> <ids.json>` | embedding row per token ID |
 | `attn` | `<model.safetensors> <config.json> <layer> <input.json>` | one layer's attention output for the given rows |
@@ -48,9 +49,9 @@ checkpoint so the result stays valid JSON.
 ## Calling Ekroe from an app
 
 Pass the arguments as a list so the shell never interprets the prompt.
-Check the exit status first. On success, each command in the table writes
-one JSON value to stdout. On failure, read the error from stderr. Help
-and version output are plain text.
+For single requests, check the exit status first. A successful command
+writes one JSON value to stdout. On failure, read the error from stderr.
+Help and version output are plain text.
 
 This Python example runs from the repository root after a release build.
 
@@ -65,9 +66,49 @@ result = subprocess.run(
 print(json.loads(result.stdout))  # hahaha.
 ```
 
-Each generation call starts a new process and loads the checkpoint again.
-To measure how long users wait, time the whole generation call. The
-decode rate from `bench` excludes loading and prompt processing.
+Each `generate` or `generate-text` call starts a new process and loads the
+checkpoint again. The decode rate from `bench` excludes loading and prompt
+processing.
+
+## Successive requests
+
+`ekroe run <model-dir>` loads `config.json` and `model.safetensors` once.
+It also tries to load `tokenizer.json` once. If the tokenizer is missing
+or unsupported, you can still send token IDs. Each request starts at
+position zero with no conversation history.
+
+Send one UTF-8 JSON object per line on stdin. Include `count` and exactly
+one of `prompt` (text) or `ids` (an array of token IDs). The same
+[generation settings](#generation-settings) apply to each request.
+For text, set `literal_specials` to `true` to treat special markers as
+ordinary text. For sampling, include exactly `count` values in `randoms`
+on the same line. Ekroe never reads another line for random numbers.
+
+```json
+{"prompt":"ha ha!","count":2,"temperature":0.8,"top_p":0.9,"randoms":[0.1,0.7]}
+```
+
+Ekroe processes requests in order and flushes one JSON reply per line.
+The `text` or `ids` field contains only the generated continuation.
+Check for an `error` field before using the result. A bad request,
+including an empty line or a line over 16 MiB before the newline, gets
+one error reply. The process continues with the next line. Closing stdin
+ends the process normally. Model loading and I/O failures go to stderr
+and cause a nonzero exit.
+
+```python
+import json
+import subprocess
+
+with subprocess.Popen(
+    ["./target/release/ekroe", "run", "sample"],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8",
+) as engine:
+    for prompt in ["ha ha!", "ha", "ha ha!"]:
+        print(json.dumps({"prompt": prompt, "count": 4}), file=engine.stdin, flush=True)
+        reply = json.loads(engine.stdout.readline())
+        print(reply)  # {'text': 'hahaha.'}, {'text': '1111'}, {'text': 'hahaha.'}
+```
 
 ## Text prompts
 
@@ -96,11 +137,12 @@ By default, `encode` and `generate-text` recognize special markers such as
 `--literal-specials` to the command. Ekroe then treats added tokens marked
 `special: true` as ordinary text. Decoding always keeps special tokens.
 
-`decode` and `generate-text` allow up to 16 MiB of decoded text by default.
+`decode`, `generate-text` and text requests in `run` allow up to 16 MiB of
+decoded text by default.
 Set `EKROE_MAX_DECODE_BYTES` to a positive integer to change the limit.
 Ekroe counts UTF-8 bytes after replacing invalid sequences and before
-escaping the text for JSON. If the output is too large, neither command
-prints partial text.
+escaping the text for JSON. If the output is too large, Ekroe returns an
+error without printing partial text.
 
 Each token needs at least one byte, so `generate-text` rejects a `count`
 above the byte limit before reading stdin. After each token, it checks
@@ -123,7 +165,7 @@ window along with the prompt. See [CPU benchmarks](benchmarks.md) for
 examples.
 
 Two optional environment variables control large BF16 projections for
-`logits`, `generate`, `generate-text` and `bench`.
+`logits`, `generate`, `generate-text`, `run` and `bench`.
 
 - `EKROE_PACK_BF16=1` enables lossless packing on x86-64 CPUs with
   AVX-512F and AVX-512DQ. The first prompt takes longer and uses more RAM.
@@ -147,7 +189,8 @@ repeated fields.
 
 - `{"count": 4}` generates four tokens greedily.
 - `{"count": 4, "temperature": 0.8, "top_p": 0.9}` samples four tokens.
-  Supply `count` finite random numbers in `[0, 1)` on stdin, one per line.
+  Supply `count` finite random numbers in `[0, 1)` on stdin, one per line
+  for `generate` and `generate-text` or in the `randoms` array for `run`.
 
 Omit `temperature` for greedy decoding. To sample, set it to a finite
 positive number. `top_p` defaults to `1.0` and must be in `(0, 1]`.

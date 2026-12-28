@@ -47,6 +47,26 @@ Both generation commands print only the new tokens. Set the length with
 `count` in `tokens.json`. For arbitrary prompts, use a
 [pretrained checkpoint](docs/configuration.md#using-a-pretrained-checkpoint).
 
+### Keep the model loaded
+
+Start `cargo run --release -- run sample` and enter these lines one at a
+time. Each request starts with a fresh KV cache.
+
+```jsonl
+{"prompt":"ha ha!","count":4}
+{"ids":[1,2,3],"count":4}
+```
+
+Ekroe replies after each line and exits when you close stdin.
+
+```jsonl
+{"text":"hahaha."}
+{"ids":[1,1,1,4]}
+```
+
+See [successive requests](docs/configuration.md#successive-requests) for
+sampling, error handling and a Python example.
+
 ## Experiments
 
 ### [01 - The invisible space](docs/experiments/01-the-invisible-space.md)
@@ -70,6 +90,7 @@ or [compare speed and RAM with four threads](docs/benchmarks.md#four-thread-comp
 | `encode` / `decode` | Token IDs from text or text from IDs | GPT-2 and Qwen |
 | `generate-text` | New text as a JSON string | GPT-2 and Qwen |
 | `generate` | New token IDs | All supported models |
+| `run` | One JSON reply per request | IDs for all supported models, text for GPT-2 and Qwen |
 | `bench` | Generation speed in tokens per second | All supported models |
 | `logits` | One next-token score per vocabulary entry | All supported models |
 | `inspect` | Tensor names, types, shapes and first values | Any supported safetensors file |
@@ -79,7 +100,8 @@ or [compare speed and RAM with four threads](docs/benchmarks.md#four-thread-comp
 
 Run `cargo run --release -- --help` for the argument order. Generation
 is greedy by default. For [top-p sampling](docs/configuration.md#generation-settings),
-set a temperature and supply one random number per token on stdin.
+set a temperature and supply one random number per token. With `run`,
+include the numbers in the request.
 
 ## Model support and limits
 

@@ -13,8 +13,22 @@ pub struct Tokens {
     pub top_p: f64,
 }
 
-fn full_top_p() -> f64 {
+pub fn full_top_p() -> f64 {
     1.0
+}
+
+impl Tokens {
+    pub fn validate(&self) -> Result<()> {
+        if let Some(temperature) = self.temperature
+            && (!temperature.is_finite() || temperature <= 0.0)
+        {
+            bail!("temperature must be a positive number, got {temperature}");
+        }
+        if !self.top_p.is_finite() || self.top_p <= 0.0 || self.top_p > 1.0 {
+            bail!("top_p must be in (0, 1], got {}", self.top_p);
+        }
+        Ok(())
+    }
 }
 
 pub fn parse_tokens(text: &str) -> Result<Tokens> {
@@ -22,13 +36,8 @@ pub fn parse_tokens(text: &str) -> Result<Tokens> {
         bail!("tokens.json must be a JSON object");
     }
     let tokens: Tokens = serde_json::from_str(text).context("invalid tokens.json")?;
-    if let Some(temperature) = tokens.temperature
-        && (!temperature.is_finite() || temperature <= 0.0)
-    {
-        bail!("tokens.json: temperature must be a positive number, got {temperature}");
-    }
-    if !tokens.top_p.is_finite() || tokens.top_p <= 0.0 || tokens.top_p > 1.0 {
-        bail!("tokens.json: top_p must be in (0, 1], got {}", tokens.top_p);
+    if let Err(error) = tokens.validate() {
+        bail!("tokens.json: {error}");
     }
     Ok(tokens)
 }

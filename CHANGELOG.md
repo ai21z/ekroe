@@ -6,6 +6,12 @@ which parts of the CLI are public.
 
 ## Unreleased
 
+### Added
+
+- Keep a model loaded with [`ekroe run`](docs/configuration.md#successive-requests).
+  Send independent text or token ID requests on stdin, one JSON object per
+  line. A failed request returns an error and leaves the next request usable.
+
 ## 0.1.0 - 2026-12-28
 
 ### Added

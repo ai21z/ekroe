@@ -88,8 +88,9 @@ tokenizer or `ids.json`.
 
 An `Engine` owns one model and an optional tokenizer. It can load the
 weights up front or wait until the first text prompt passes tokenization.
-Later requests reuse the weights and any packed matrices. The current CLI
-creates a new engine for each `generate` or `generate-text` invocation.
+Later requests reuse the weights and any packed matrices. `run` keeps one
+engine for the lifetime of the process. Each `generate` or `generate-text`
+invocation creates its own engine.
 
 ID requests use the full model vocabulary and ignore the tokenizer.
 Each text request chooses how to handle special tokens, checks that the
@@ -215,6 +216,7 @@ Release builds use LTO, one codegen unit and `panic = "abort"`.
 ```
 src/
   main.rs       CLI parsing and command dispatch
+  run.rs        JSON requests and replies over stdin and stdout
   engine.rs     model loading and independent text and token ID requests
   tokenizer/
     mod.rs      GPT-2 and Qwen tokenization, added tokens, UTF-8 decoding

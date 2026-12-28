@@ -6,6 +6,7 @@ mod math;
 mod model;
 #[cfg(target_arch = "x86_64")]
 mod packed;
+mod run;
 mod sampling;
 mod tensors;
 mod tokenizer;
@@ -342,6 +343,7 @@ const USAGE: &str = "usage: ekroe <command> [arguments]
   block <model.safetensors> <config.json> <layer> <input.json>
   logits <model.safetensors> <config.json> <ids.json>
   bench <model.safetensors> <config.json> <ids.json> <steps>
+  run <model-dir>  (one JSON request per line on stdin)
   generate <model.safetensors> <config.json> <ids.json> <tokens.json>
   encode <tokenizer.json> <text> [--literal-specials]
   decode <tokenizer.json> <ids.json>
@@ -375,6 +377,7 @@ fn run() -> Result<()> {
     let json = match (command.as_str(), args) {
         ("-h" | "--help", []) => USAGE.to_owned(),
         ("-V" | "--version", []) => concat!("ekroe ", env!("CARGO_PKG_VERSION")).to_owned(),
+        ("run", [dir]) => return run::requests(dir),
         ("encode", [path, text, options @ ..]) => {
             let literal = literal_specials(options)?;
             let tokenizer = Tokenizer::load(path)?;
