@@ -54,6 +54,22 @@ For the generated IDs, see the [quick start](../README.md#quick-start).
 
 ## Reference checks
 
+### Qwen3 and the trailing space
+
+[The invisible space](experiments/01-the-invisible-space.md) uses two raw
+prompts that differ by one ASCII space. The [verification script](experiments/verify_greece.py)
+checks the pinned Qwen3-0.6B files, then compares Ekroe's tokenization and
+decoded text with Hugging Face Tokenizers 0.22.2. NumPy 2.4.6 independently
+recomputes the full prefix in float64 before each prediction.
+
+Release builds of [`1832951`](https://github.com/ai21z/ekroe/commit/1832951d9b4ea4eaa346e374b4ed68383cc684e4)
+matched all eight greedy choices on Windows x64 and Linux x64 (Ubuntu
+under WSL 2). The IDs were identical with BF16 packing off and on.
+
+[Run this check on Windows or Linux](experiments/01-the-invisible-space.md#verify-the-predictions)
+separately from `cargo test`. The [forward pass comparisons](#forward-passes)
+below also measure logit differences on other prompts.
+
 ### Tokenizers
 
 Ekroe matched Hugging Face `tokenizers` 0.22.2 exactly on 45 encoding
