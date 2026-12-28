@@ -108,6 +108,9 @@ whether the remaining tokens can still fit and stops if they can't.
 
 Ekroe supports GPT-2 and Qwen byte-level BPE tokenizers with contiguous
 IDs starting at zero. Qwen normalizes ordinary text to Unicode NFC.
+In `added_tokens`, new tokens must have consecutive IDs in file order,
+starting at the size of the base vocabulary. Entries for tokens already
+in the vocabulary keep their original IDs and can appear anywhere.
 Ekroe rejects duplicate symbols, conflicting IDs, unsupported splitting
 rules, padding and truncation.
 
@@ -120,7 +123,7 @@ window along with the prompt. See [CPU benchmarks](benchmarks.md) for
 examples.
 
 Two optional environment variables control large BF16 projections for
-`logits`, `generate` and `bench`.
+`logits`, `generate`, `generate-text` and `bench`.
 
 - `EKROE_PACK_BF16=1` enables lossless packing on x86-64 CPUs with
   AVX-512F and AVX-512DQ. The first prompt takes longer and uses more RAM.
@@ -167,6 +170,8 @@ The configured layer count must match the checkpoint.
 Set `n_embd`, `n_head` and `n_layer`. The embedding width must be positive
 and divisible by the number of heads. If you include `n_positions` or
 `vocab_size`, they must match the corresponding embedding tables.
+If you set `n_inner`, it must match the positive MLP intermediate width
+in every layer. Omit it or use `null` to infer the width from the weights.
 
 Ekroe uses tanh GELU (`gelu_new` or `gelu_pytorch_tanh`), LayerNorm
 with epsilon `1e-5`, scaled self-attention and tied output weights.
@@ -190,7 +195,7 @@ checkpoints must include them in every layer or omit them entirely.
 | `rms_norm_eps` | Defaults to `1e-6`. Must be finite and positive. |
 | `max_position_embeddings` | Limits the number of positions the model can process. |
 | `vocab_size` | Must match the number of token embeddings. |
-| `attention_bias` | For Qwen3, this flag must agree with the projection biases in every layer. |
+| `attention_bias` | For `llama` and `qwen3`, `true` requires all four projection biases in every layer and `false` forbids them. Omit the flag to infer biases from the weights. Qwen2 can have biases on Q, K and V alone. |
 
 ### Output weights
 

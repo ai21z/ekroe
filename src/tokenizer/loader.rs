@@ -168,14 +168,13 @@ impl TokenizerFile {
     }
 
     fn added_tokens(
-        mut self,
+        self,
         profile: Profile,
         pieces: &mut Vec<Vec<u8>>,
         alphabet: &[Option<u8>],
     ) -> Result<(AddedTokens, AddedTokens)> {
         let mut seen = HashSet::new();
-        self.added_tokens.sort_by_key(|token| token.id);
-        for (i, token) in self.added_tokens.iter().enumerate() {
+        for token in &self.added_tokens {
             let id = token.id;
             let text = &token.content;
             ensure!(
@@ -183,14 +182,14 @@ impl TokenizerFile {
                 "unsupported added token at ID {id}"
             );
             ensure!(seen.insert(text), "duplicate added token {text:?}");
-            ensure!(
-                i == 0 || self.added_tokens[i - 1].id != id,
-                "duplicate added token ID {id}"
-            );
             if let Some(&known) = self.model.vocab.get(text) {
                 ensure!(id == known, "conflicting added token {text:?}");
             } else {
-                ensure!(id == pieces.len(), "unexpected added token ID {id}");
+                ensure!(
+                    id == pieces.len(),
+                    "unexpected added token ID {id} for {text:?}, expected {} in file order",
+                    pieces.len()
+                );
                 // ByteLevel falls back to UTF-8 for the entire token if any symbol is unmapped.
                 let piece = text
                     .chars()

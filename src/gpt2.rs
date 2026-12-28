@@ -342,6 +342,11 @@ pub fn validate_block_layer(
     if inner == 0 {
         bail!("{mlp}.c_fc.weight must have a positive output width");
     }
+    if let Some(expected) = config.n_inner
+        && inner != expected
+    {
+        bail!("config n_inner is {expected} but {mlp}.c_fc.weight has output width {inner}");
+    }
     expect_shape(tensors, &format!("{mlp}.c_fc.bias"), &[inner])?;
     expect_shape(
         tensors,
@@ -595,6 +600,7 @@ mod tests {
             n_embd: 2,
             n_head: 1,
             n_layer: 0,
+            n_inner: None,
             n_positions: None,
             vocab_size: None,
         };
@@ -611,6 +617,7 @@ mod tests {
             n_embd: 2,
             n_head: 1,
             n_layer: 0,
+            n_inner: None,
             n_positions: None,
             vocab_size: None,
         };
@@ -680,6 +687,7 @@ mod tests {
             n_embd: 2,
             n_head: 1,
             n_layer: 0,
+            n_inner: None,
             n_positions: Some(16),
             vocab_size: Some(12),
         };
@@ -688,6 +696,7 @@ mod tests {
             n_embd: 2,
             n_head: 1,
             n_layer: 0,
+            n_inner: None,
             n_positions: None,
             vocab_size: Some(99),
         };
@@ -702,6 +711,7 @@ mod tests {
             n_embd: 2,
             n_head: 1,
             n_layer: 0,
+            n_inner: None,
             n_positions: Some(99),
             vocab_size: None,
         };
@@ -737,6 +747,7 @@ mod tests {
             n_embd: 4,
             n_head: 2,
             n_layer: 2,
+            n_inner: None,
             n_positions: Some(8),
             vocab_size: Some(6),
         }
@@ -916,11 +927,22 @@ mod tests {
     }
 
     #[test]
+    fn gpt2_checks_configured_mlp_width() {
+        let mut config = tiny_config();
+        config.n_inner = Some(8);
+        assert!(Gpt2Model::new(config.clone(), tiny_tensors()).is_ok());
+        config.n_inner = Some(7);
+        let error = Gpt2Model::new(config, tiny_tensors()).err().unwrap();
+        assert!(error.to_string().contains("n_inner"), "{error}");
+    }
+
+    #[test]
     fn gpt2_model_rejects_bad_shapes() {
         let config = Gpt2Config {
             n_embd: 4,
             n_head: 2,
             n_layer: 1,
+            n_inner: None,
             n_positions: Some(8),
             vocab_size: Some(6),
         };
@@ -942,6 +964,7 @@ mod tests {
             n_embd: 4,
             n_head: 2,
             n_layer: 1,
+            n_inner: None,
             n_positions: Some(8),
             vocab_size: Some(6),
         };
@@ -1009,6 +1032,7 @@ mod tests {
             n_embd: usize::MAX,
             n_head: usize::MAX,
             n_layer: 0,
+            n_inner: None,
             n_positions: None,
             vocab_size: None,
         };

@@ -47,9 +47,18 @@ Keep `publish = false`. Move the entries under a dated heading such as
   preserves the IDs and explain any regression in the PR.
 - [ ] Verify the version, changelog, supported models and limitations.
   Resolve or explicitly defer open release issues.
+- [ ] Compare [THIRD_PARTY_NOTICES](../THIRD_PARTY_NOTICES) with the
+  versions in `Cargo.lock` and the license files in each crate. Update
+  the notices when dependencies change.
 
 After merging, verify CI on the exact `main` commit. Tag it `v0.1.0`
-and build both archives from that tag. Include the CLI, license, sample
-files and quick start. Verify each archive's SHA-256 checksum, extract it
-into a clean directory and rerun the examples. Publish the archives,
-checksums and release notes on GitHub, then close the milestone.
+and build both archives from that tag. Include the CLI, sample files,
+quick start, `LICENSE` and `THIRD_PARTY_NOTICES`. Run `rustc --print sysroot`
+with the toolchain used for each build. From `share/doc/rust/` under that
+path, copy `COPYRIGHT-library.html` and the `licenses/` directory into
+the archive root.
+
+Verify each archive's SHA-256 checksum, extract it into a clean directory,
+check that the license files and notices are present and rerun the examples.
+Publish the archives, checksums and release notes on GitHub, then close
+the milestone.

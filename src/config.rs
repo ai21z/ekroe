@@ -10,6 +10,8 @@ pub struct Gpt2Config {
     pub n_head: usize,
     pub n_layer: usize,
     #[serde(default)]
+    pub n_inner: Option<usize>,
+    #[serde(default)]
     pub n_positions: Option<usize>,
     #[serde(default)]
     pub vocab_size: Option<usize>,
@@ -193,6 +195,9 @@ pub fn parse_config(text: &str) -> Result<ModelConfig> {
         }
         let config: Gpt2Config = serde_json::from_value(value)
             .context("config.json is not a valid GPT-2 config (needs n_embd, n_head, n_layer)")?;
+        if config.n_inner == Some(0) {
+            bail!("config.json: n_inner must be greater than 0");
+        }
         config.qkv_width()?;
         Ok(ModelConfig::Gpt2(config))
     } else {
@@ -540,6 +545,18 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn gpt2_accepts_only_positive_or_null_inner_widths() {
+        let mut config: Value =
+            serde_json::from_str(include_str!("../sample/config.json")).unwrap();
+        for width in [json!(0), json!(-1), json!("bad")] {
+            config["n_inner"] = width;
+            assert!(parse_config(&config.to_string()).is_err());
+        }
+        config["n_inner"] = Value::Null;
+        assert!(parse_config(&config.to_string()).is_ok());
     }
 
     #[test]
