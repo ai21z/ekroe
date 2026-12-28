@@ -105,7 +105,7 @@ fn sampling_inputs(
 mod tests {
     use super::*;
     use crate::config::read_config;
-    use crate::sampling::parse_tokens;
+    use crate::sampling::{parse_tokens, sample_token};
 
     fn sample(dir: &str) -> Engine {
         let config = read_config(&format!("{dir}/config.json")).unwrap();
@@ -141,6 +141,57 @@ mod tests {
                 ids
             );
         }
+    }
+
+    #[test]
+    fn sampled_requests_match_fresh_full_prefixes() {
+        let tokens = parse_tokens(r#"{"count":4,"temperature":0.83,"top_p":0.87}"#).unwrap();
+        let short: &[usize] = &[1, 2, 3];
+        let draws = [0.12, 0.33, 0.92, 0.61];
+        for dir in ["sample", "sample/llama"] {
+            let mut engine = sample(dir);
+            // Four predictions consume only three more positions in the 16-token context.
+            assert!(engine.generate_ids(&[4; 14], &tokens, no_randoms).is_err());
+            for (prompt, randoms) in [
+                (short, draws),
+                (&[4; 13], [0.85, 0.28, 0.46, 0.04]),
+                (short, draws),
+            ] {
+                let ids = engine
+                    .generate_ids(prompt, &tokens, |n| {
+                        assert_eq!(n, randoms.len());
+                        Ok(randoms.to_vec())
+                    })
+                    .unwrap();
+                let mut fresh =
+                    load_model(&engine.config, load_tensors(&engine.path).unwrap()).unwrap();
+                let mut prefix = prompt.to_vec();
+                for r in randoms {
+                    let logits = fresh.logits(&prefix).unwrap();
+                    let id = sample_token(&logits, tokens.temperature.unwrap(), tokens.top_p, r)
+                        .unwrap();
+                    prefix.push(id);
+                }
+                assert_eq!(ids, &prefix[prompt.len()..], "{dir}: {prompt:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn decoder_error_discards_partial_output_and_resets_the_model() {
+        let mut engine = sample("sample");
+        let tokens = parse_tokens(r#"{"count":4}"#).unwrap();
+        // The first "ha" fits, but the second leaves too little room for two more tokens.
+        engine.tokenizer.as_mut().unwrap().max_decode_bytes = 5;
+        let error = engine
+            .generate_text("ha ha!", &tokens, false, no_randoms)
+            .unwrap_err();
+        assert_eq!(error.to_string(), "decoded text exceeds 5 bytes");
+        assert!(engine.model.as_mut().unwrap().step(1).is_err());
+        let text = engine
+            .generate_text("ha", &tokens, false, no_randoms)
+            .unwrap();
+        assert_eq!(text, "1111");
     }
 
     #[test]

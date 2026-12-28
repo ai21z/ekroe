@@ -913,6 +913,7 @@ mod tests {
         let _ = model.logits(&[1, 2]).unwrap();
         let error = model.logits(&[]).unwrap_err().to_string();
         assert!(error.contains("at least one token"), "{error}");
+        assert!(model.caches.is_empty());
         let error = model.step(3).unwrap_err().to_string();
         assert!(error.contains("prior logits call"), "{error}");
     }
