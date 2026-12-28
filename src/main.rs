@@ -1,4 +1,5 @@
 mod config;
+mod engine;
 mod gpt2;
 mod llama;
 mod math;
@@ -20,14 +21,15 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::de::{self, DeserializeSeed, SeqAccess, Visitor};
 
 use crate::config::{Gpt2Config, ModelConfig, read_config};
+use crate::engine::Engine;
 use crate::gpt2::{
     LayerCache, attention, block_layer, embedding_rows, validate_attention_layer,
     validate_block_layer,
 };
-use crate::model::{Model, load_model, validate_generation};
-use crate::sampling::{Tokens, ensure_finite_logits, read_randoms, read_tokens};
+use crate::model::load_model;
+use crate::sampling::{ensure_finite_logits, read_randoms, read_tokens};
 use crate::tensors::{inspect, load_tensors, tensor};
-use crate::tokenizer::{Profile, TextDecoder, Tokenizer};
+use crate::tokenizer::Tokenizer;
 
 fn read_ids(path: &str) -> Result<Vec<usize>> {
     let text = fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
@@ -240,28 +242,17 @@ fn logits(model_path: &str, config_path: &str, ids_path: &str) -> Result<String>
     serde_json::to_string(&scores).context("serializing logits to JSON")
 }
 
-fn sampling_inputs(model: &dyn Model, ids: &[usize], tokens: &Tokens) -> Result<Vec<f64>> {
-    validate_generation(model, ids, tokens)?;
-    match tokens.temperature {
-        Some(_) => read_randoms(tokens.count),
-        None => Ok(Vec::new()),
-    }
-}
-
 fn generate_ids(
     model_path: &str,
     config_path: &str,
     ids_path: &str,
     tokens_path: &str,
 ) -> Result<String> {
-    let config = read_config(config_path)?;
-    let tensors = load_tensors(model_path)?;
-    let mut model = load_model(&config, tensors)?;
+    let mut engine = Engine::new(model_path, read_config(config_path)?, None);
+    engine.load()?;
     let ids = read_ids(ids_path)?;
     let tokens = read_tokens(tokens_path)?;
-    let randoms = sampling_inputs(model.as_ref(), &ids, &tokens)?;
-    let output_vocab = model.vocab_size();
-    let generated = model::generate(model.as_mut(), &ids, &tokens, &randoms, output_vocab)?;
+    let generated = engine.generate_ids(&ids, &tokens, read_randoms)?;
     serde_json::to_string(&generated).context("serializing generated ids to JSON")
 }
 
@@ -284,46 +275,10 @@ fn generate_text(
     literal_specials: bool,
 ) -> Result<String> {
     let config = read_config(&format!("{dir}/config.json"))?;
-    let mut tokenizer = load_decoder(&format!("{dir}/tokenizer.json"))?;
-    tokenizer.literal_specials = literal_specials;
+    let tokenizer = load_decoder(&format!("{dir}/tokenizer.json"))?;
     let tokens = read_tokens(tokens_path)?;
-    let limit = tokenizer.max_decode_bytes;
-    if tokens.count > limit {
-        bail!("decoded text exceeds {limit} bytes");
-    }
-    let expected = match &config {
-        ModelConfig::Gpt2(_) => Profile::Gpt2,
-        ModelConfig::Llama(c) if c.model_type.as_deref() == Some("llama") => {
-            bail!("generate-text supports GPT-2 and Qwen, use generate with IDs for Llama");
-        }
-        ModelConfig::Llama(_) => Profile::Qwen,
-    };
-    if tokenizer.profile != expected {
-        bail!("tokenizer.json does not match the model family in config.json");
-    }
-    let ids = tokenizer.encode(prompt)?;
-    if ids.is_empty() {
-        bail!("text prompt must contain at least one token");
-    }
-    let mut model = load_model(&config, load_tensors(&format!("{dir}/model.safetensors"))?)?;
-    if tokenizer.vocab_size() > model.vocab_size() {
-        bail!(
-            "tokenizer has {} tokens but the model only has {} vocabulary rows",
-            tokenizer.vocab_size(),
-            model.vocab_size()
-        );
-    }
-    let randoms = sampling_inputs(model.as_ref(), &ids, &tokens)?;
-    let mut decoder = TextDecoder::new(limit);
-    model::generate_into(
-        model.as_mut(),
-        &ids,
-        &tokens,
-        &randoms,
-        tokenizer.vocab_size(),
-        |index, id| decoder.push(tokenizer.piece(id, index)?, tokens.count - index - 1),
-    )?;
-    decoder.finish()
+    let mut engine = Engine::new(&format!("{dir}/model.safetensors"), config, Some(tokenizer));
+    engine.generate_text(prompt, &tokens, literal_specials, read_randoms)
 }
 
 fn bench(model_path: &str, config_path: &str, ids_path: &str, steps: &str) -> Result<String> {
@@ -422,9 +377,8 @@ fn run() -> Result<()> {
         ("-V" | "--version", []) => concat!("ekroe ", env!("CARGO_PKG_VERSION")).to_owned(),
         ("encode", [path, text, options @ ..]) => {
             let literal = literal_specials(options)?;
-            let mut tokenizer = Tokenizer::load(path)?;
-            tokenizer.literal_specials = literal;
-            serde_json::to_string(&tokenizer.encode(text)?)?
+            let tokenizer = Tokenizer::load(path)?;
+            serde_json::to_string(&tokenizer.encode(text, literal)?)?
         }
         ("decode", [path, ids]) => {
             return write_text(&load_decoder(path)?.decode(&read_ids(ids)?)?);
