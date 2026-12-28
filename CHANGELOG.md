@@ -23,3 +23,11 @@ which parts of the CLI are public.
 - Renamed Tinfer to Ekroe. Use `ekroe` for the CLI and Cargo package.
   In existing scripts, replace the `TINFER_` prefix with `EKROE_` for
   `THREADS`, `PACK_BF16` and `MAX_DECODE_BYTES`.
+
+### Fixed
+
+- Reject Llama checkpoints whose projection biases contradict
+  `attention_bias` and GPT-2 checkpoints whose MLP width disagrees with
+  `n_inner`.
+- Reject tokenizers that list new tokens out of ID order. Check the IDs
+  against the checkpoint before sorting `added_tokens` by ID.

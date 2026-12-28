@@ -259,6 +259,7 @@ impl LlamaModel {
             .context("num_key_value_heads * head_dim overflows usize")?;
         crate::tensors::check_layer_indices(&tensors, "model.layers.", config.num_hidden_layers)?;
         let qwen3 = config.model_type.as_deref() == Some("qwen3");
+        let check_bias = qwen3 || config.model_type.as_deref() == Some("llama");
         let first_q_norm = tensors.contains_key("model.layers.0.self_attn.q_norm.weight");
         for layer in 0..config.num_hidden_layers {
             let prefix = format!("model.layers.{layer}");
@@ -301,7 +302,7 @@ impl LlamaModel {
             ] {
                 let tensor_name = format!("{attn}.{name}");
                 let present = tensors.contains_key(&tensor_name);
-                if qwen3 {
+                if check_bias {
                     match config.attention_bias {
                         Some(true) if !present => {
                             bail!(
@@ -1088,9 +1089,33 @@ mod tests {
         config.model_type = Some("qwen3".to_string());
         assert!(LlamaModel::new(config.clone(), tiny_tensors(true)).is_ok());
         assert!(LlamaModel::new(config, tiny_tensors(false)).is_ok());
+    }
+
+    #[test]
+    fn llama_checks_explicit_attention_bias_in_every_layer() {
         let mut config = tiny_config();
         config.model_type = Some("llama".to_string());
+        for present in [false, true] {
+            config.attention_bias = None;
+            assert!(LlamaModel::new(config.clone(), tiny_tensors(present)).is_ok());
+            config.attention_bias = Some(present);
+            assert!(LlamaModel::new(config.clone(), tiny_tensors(present)).is_ok());
+            config.attention_bias = Some(!present);
+            assert!(LlamaModel::new(config.clone(), tiny_tensors(present)).is_err());
+        }
         config.attention_bias = Some(true);
-        assert!(LlamaModel::new(config, tiny_tensors(false)).is_ok());
+        let mut tensors = tiny_tensors(true);
+        tensors.remove("model.layers.1.self_attn.o_proj.bias");
+        assert!(LlamaModel::new(config, tensors).is_err());
+    }
+
+    #[test]
+    fn qwen2_allows_biases_on_qkv_only() {
+        let mut config = tiny_config();
+        config.model_type = Some("qwen2".to_string());
+        config.attention_bias = Some(true);
+        let mut tensors = tiny_tensors(true);
+        tensors.retain(|name, _| !name.ends_with("o_proj.bias") && !name.ends_with("_norm.weight"));
+        assert!(LlamaModel::new(config, tensors).is_ok());
     }
 }

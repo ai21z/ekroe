@@ -22,6 +22,20 @@ fn added(id: usize, content: &str, normalized: bool, special: bool) -> Value {
 }
 
 #[test]
+fn new_added_tokens_must_follow_id_order() {
+    let mut file: Value = serde_json::from_slice(GPT).unwrap();
+    file["added_tokens"] = json!([
+        added(12, "<one>", false, true),
+        added(5, "h", false, false),
+        added(13, "<two>", false, true)
+    ]);
+    let tok = parse(&file).unwrap();
+    assert_eq!(tok.encode("<one><two>").unwrap(), [12, 13]);
+    file["added_tokens"].as_array_mut().unwrap().swap(0, 2);
+    assert!(parse(&file).is_err());
+}
+
+#[test]
 fn raw_added_tokens_take_precedence_even_when_they_start_later() {
     for data in [GPT, QW] {
         let mut file: Value = serde_json::from_slice(data).unwrap();
