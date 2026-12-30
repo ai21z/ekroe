@@ -85,10 +85,10 @@ or [compare speed and RAM with four threads](docs/benchmarks.md#four-thread-comp
 
 ### [02 - The second prompt](docs/experiments/02-the-second-prompt.md)
 
-I sent Qwen3-0.6B eight requests for 32 new tokens each. On Windows,
-restarting `ekroe run` each time took a median of 12.05 seconds. Keeping
-it open took 5.47 seconds. I used four threads and BF16 packing on
-a Ryzen 9 9900X for both measurements.
+I asked Qwen3-0.6B for eight 32-token replies. On Windows, the median
+time fell from 12.05 seconds to 5.47 seconds when I kept `ekroe run`
+open between requests. Both tests used four threads and BF16 packing
+on a Ryzen 9 9900X.
 
 [Try three independent prompts](docs/experiments/02-the-second-prompt.md#reproduce-it)
 or [replay the Windows and Linux results](docs/experiments/02-the-second-prompt.md#replay-the-results).
@@ -133,9 +133,9 @@ in both configurations, BF16 packing raised median decoding speed from
 35.86 to 50.24 tokens/s and peak RAM by 874 MiB. Decode rates exclude
 model loading and prompt processing.
 
-The table below compares Ekroe's defaults on the same machine. The thread
-count changes with packing, so this comparison can't isolate the effect
-of packing alone.
+On this machine, enabling packing also changes the default thread count.
+The table below can't tell us how much of the difference comes from
+packing alone.
 
 | Qwen3-0.6B | Median tokens/second | First prompt |
 | --- | ---: | ---: |

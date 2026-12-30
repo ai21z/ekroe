@@ -19,10 +19,10 @@ or [try three prompts](#reproduce-it) with Qwen3-0.6B.
 
 ## How long did eight replies take?
 
-I used `ekroe run` for both tests. For `restart`, I closed the process
-after each reply and started another for the next request. For
-`resident`, one process answered all eight requests in order. I used
-four threads on a Ryzen 9 9900X and tried both settings for BF16 packing.
+I used `ekroe run` for both tests. In `restart`, I started a new process
+for each request. In `resident`, one process answered all eight in order.
+I tested both with BF16 packing off and on, using four threads on a
+Ryzen 9 9900X.
 
 For eight 32-token replies on Windows, packing added about two seconds
 when I restarted each time. With one process, the same setting saved
@@ -39,12 +39,13 @@ about 1.3 seconds.
 | Linux (WSL2) | 128 | Off | 37.67 s | 35.03 s | 7.0% |
 | Linux (WSL2) | 128 | On | 25.82 s | 20.02 s | 22.5% |
 
-Each time is the median of eight sessions. I used the unrounded medians
-to calculate the percentage saved by keeping the process open. The clock
-started before the first launch and stopped when the eighth complete JSON
-reply arrived. That includes process startup, loading the tokenizer and
-weights, prompt processing, generation and all earlier process exits. I
-recorded the final shutdown separately.
+I started the clock just before the first launch and stopped it when
+the eighth complete JSON reply arrived. That includes startup, loading
+the tokenizer and weights, processing prompts, generating replies and
+closing earlier processes. I timed the final shutdown separately.
+
+Each time is the median of eight sessions. I calculated the percentage
+saved before rounding the medians.
 
 Both approaches load the model for the first reply. In the
 [eight saved rounds](02-results.json), the open process reached the
@@ -99,9 +100,9 @@ exceeded `ru_maxrss` by about 1 MiB in these runs.
   incremental steps. The earlier
   [decode benchmark](../benchmarks.md#four-thread-comparison-with-llamacpp)
   timed 32 incremental steps and excluded loading and prompt processing.
-- I excluded six warm-up sessions per system. I rotated the order of
-  the four main configurations. Over eight rounds, each ran first twice,
-  second twice, third twice and last twice for each reply length.
+- I excluded six warm-up sessions per system. For each reply length,
+  I rotated the four main configurations so each ran twice in every
+  position over eight rounds.
 - Separate `bench` checks before and after each series confirmed four
   threads and the requested packing settings. `run` doesn't report
   these settings per reply.

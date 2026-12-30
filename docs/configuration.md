@@ -90,11 +90,13 @@ on the same line. Ekroe never reads another line for random numbers.
 
 Ekroe processes requests in order and flushes one JSON reply per line.
 The `text` or `ids` field contains only the generated continuation.
-Check for an `error` field before using the result. A bad request,
-including an empty line or a line over 16 MiB before the newline, gets
-one error reply. The process continues with the next line. Closing stdin
-ends the process normally. Model loading and I/O failures go to stderr
-and cause a nonzero exit.
+Check for an `error` field first. If a request is invalid, empty or longer
+than 16 MiB before the newline, Ekroe replies with one error and reads
+the next line.
+
+Close stdin to exit normally. If the model fails to load or an I/O
+operation fails, Ekroe writes the error to stderr and exits with a
+nonzero status.
 
 ```python
 import json

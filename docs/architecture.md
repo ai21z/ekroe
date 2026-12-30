@@ -88,9 +88,9 @@ tokenizer or `ids.json`.
 
 An `Engine` owns one model and an optional tokenizer. It can load the
 weights up front or wait until the first text prompt passes tokenization.
-Later requests reuse the weights and any packed matrices. `run` keeps one
-engine for the lifetime of the process. Each `generate` or `generate-text`
-invocation creates its own engine.
+With `run`, one engine reuses the weights and any packed matrices across
+requests. Each call to `generate` or `generate-text` creates a new
+engine.
 
 ID requests use the full model vocabulary and ignore the tokenizer.
 Each text request chooses how to handle special tokens, checks that the

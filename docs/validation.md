@@ -79,10 +79,9 @@ zero. On Windows x64 and Linux x64 (Ubuntu under WSL2), the
 choices for the Greece prompts. It compared a longer prompt and
 sampling with fixed random numbers against fresh Ekroe processes.
 
-Each platform passed 14 requests and three decoder checks with BF16
-packing off, then again with it on. In the decoder checks, Ekroe hit a
-10-byte limit partway through generation. The next text and ID requests
-both returned the expected replies.
+On each platform, Ekroe passed 14 requests and three decoder checks
+with BF16 packing off and again with it on. After hitting a 10-byte
+limit mid-reply, Ekroe answered the next text and ID requests correctly.
 
 [Verify request isolation](experiments/02-the-second-prompt.md#verify-request-isolation)
 or [replay the benchmark](experiments/02-the-second-prompt.md#replay-the-results).
