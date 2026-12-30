@@ -70,6 +70,24 @@ under WSL 2). The IDs were identical with BF16 packing off and on.
 separately from `cargo test`. The [forward pass comparisons](#forward-passes)
 below also measure logit differences on other prompts.
 
+### Independent requests with Qwen3
+
+[The second prompt](experiments/02-the-second-prompt.md) checks that
+`ekroe run` can reuse the weights while each request starts at position
+zero. On Windows x64 and Linux x64 (Ubuntu under WSL2), the
+[verifier](experiments/verify_requests.py) matched all eight NumPy
+choices for the Greece prompts. It compared a longer prompt and
+sampling with fixed random numbers against fresh Ekroe processes.
+
+Each platform passed 14 requests and three decoder checks with BF16
+packing off, then again with it on. In the decoder checks, Ekroe hit a
+10-byte limit partway through generation. The next text and ID requests
+both returned the expected replies.
+
+[Verify request isolation](experiments/02-the-second-prompt.md#verify-request-isolation)
+or [replay the benchmark](experiments/02-the-second-prompt.md#replay-the-results).
+The timed requests used fresh unpacked Ekroe outputs as their reference.
+
 ### Tokenizers
 
 Ekroe matched Hugging Face `tokenizers` 0.22.2 exactly on 45 encoding

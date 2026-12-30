@@ -83,6 +83,16 @@ I removed the last space, marked here with `␠`.
 [Reproduce both runs](docs/experiments/01-the-invisible-space.md#reproduce-it)
 or [compare speed and RAM with four threads](docs/benchmarks.md#four-thread-comparison-with-llamacpp).
 
+### [02 - The second prompt](docs/experiments/02-the-second-prompt.md)
+
+I sent Qwen3-0.6B eight requests for 32 new tokens each. On Windows,
+restarting `ekroe run` each time took a median of 12.05 seconds. Keeping
+it open took 5.47 seconds. I used four threads and BF16 packing on
+a Ryzen 9 9900X for both measurements.
+
+[Try three independent prompts](docs/experiments/02-the-second-prompt.md#reproduce-it)
+or [replay the Windows and Linux results](docs/experiments/02-the-second-prompt.md#replay-the-results).
+
 ## Commands
 
 | Command | What it returns | Models |
