@@ -1,7 +1,7 @@
 use std::io::{self, BufRead, BufWriter, Read, Write};
 
 use anyhow::{Result, bail, ensure};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::config::read_config;
 use crate::engine::Engine;
@@ -11,7 +11,9 @@ use crate::sampling::{Tokens, full_top_p};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
+    #[serde(default, deserialize_with = "non_null")]
     prompt: Option<String>,
+    #[serde(default, deserialize_with = "non_null")]
     ids: Option<Vec<usize>>,
     count: usize,
     temperature: Option<f64>,
@@ -21,6 +23,12 @@ struct Request {
     randoms: Vec<f64>,
     #[serde(default)]
     literal_specials: bool,
+}
+
+fn non_null<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 #[derive(Serialize)]
@@ -84,7 +92,7 @@ pub fn requests(dir: &str) -> Result<()> {
     let mut engine = Engine::new(&format!("{dir}/model.safetensors"), config, tokenizer.ok());
     engine.load()?;
 
-    const MAX_LINE: u64 = 16 * 1024 * 1024;
+    const MAX_LINE: usize = 16 * 1024 * 1024;
     let mut input = io::stdin().lock();
     let mut output = BufWriter::new(io::stdout().lock());
     let mut line = Vec::new();
@@ -92,16 +100,22 @@ pub fn requests(dir: &str) -> Result<()> {
         line.clear();
         let n = input
             .by_ref()
-            .take(MAX_LINE + 1)
+            .take(MAX_LINE as u64 + 2)
             .read_until(b'\n', &mut line)?;
         if n == 0 {
             return Ok(());
         }
-        let reply = if n as u64 > MAX_LINE && !line.ends_with(b"\n") {
-            input.skip_until(b'\n')?;
+        let payload = line
+            .strip_suffix(b"\r\n")
+            .or_else(|| line.strip_suffix(b"\n"))
+            .unwrap_or(&line);
+        let reply = if payload.len() > MAX_LINE {
+            if !line.ends_with(b"\n") {
+                input.skip_until(b'\n')?;
+            }
             Reply::Error(format!("request exceeds {MAX_LINE} bytes"))
         } else {
-            generate(&mut engine, &line, tokenizer_error.as_deref())
+            generate(&mut engine, payload, tokenizer_error.as_deref())
                 .unwrap_or_else(|e| Reply::Error(format!("{e:#}")))
         };
         serde_json::to_writer(&mut output, &reply)?;
