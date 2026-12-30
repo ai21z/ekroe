@@ -6,11 +6,14 @@ which parts of the CLI are public.
 
 ## Unreleased
 
+## 0.2.0 - 2026-12-30
+
 ### Added
 
 - Keep a model loaded with [`ekroe run`](docs/configuration.md#successive-requests).
   Send text or token IDs on stdin, one JSON object per line. Each request
-  starts fresh. If one fails, Ekroe reports the error and reads the next line.
+  starts with an empty key-value cache. If a request fails, Ekroe returns
+  a JSON error and reads the next line.
 
 ## 0.1.0 - 2026-12-28
 

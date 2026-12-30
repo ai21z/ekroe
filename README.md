@@ -16,12 +16,20 @@ pass from scratch in Rust, without machine learning libraries.
 Try Qwen3-0.6B with two prompts that differ by one space. To skip the
 model download, go to [Testing](#testing).
 
+Download and extract [Ekroe v0.2.0 or later](https://github.com/ai21z/ekroe/releases)
+for Windows or Linux x64. You can also build from source with Rust 1.101.0.
+
 Save `model.safetensors`, `config.json` and `tokenizer.json` from
 [Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B/tree/c1899de289a04d12100db370d81485cdf75e47ca)
-in `../Qwen3-0.6B` beside the repository. The download is about 1.5 GB.
+in a folder called `Qwen3-0.6B` beside the extracted Ekroe folder or the
+repository. The model download is about 1.5 GB.
 
-Run this from the repository root with Rust 1.101.0. The published
-v0.1.0 binary doesn't include `ekroe run`.
+Open a terminal in the extracted folder.
+
+- In Windows PowerShell, run `.\ekroe.exe run ../Qwen3-0.6B`.
+- On Linux, run `./ekroe run ../Qwen3-0.6B`.
+
+If you're building from source, run this from the repository root.
 
 ```sh
 cargo run --release --locked -- run ../Qwen3-0.6B

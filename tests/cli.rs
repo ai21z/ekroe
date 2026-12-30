@@ -117,6 +117,8 @@ fn run_rejects_bad_requests_without_consuming_the_next_line() {
     let invalid = [
         "{",
         r#"{"prompt":"ha","ids":[1],"count":1}"#,
+        r#"{"prompt":null,"ids":[1],"count":1}"#,
+        r#"{"prompt":"ha","ids":null,"count":1}"#,
         r#"{"ids":[12],"count":1}"#,
         r#"{"ids":[1],"count":1,"count":2}"#,
         r#"{"ids":[1],"count":1,"temprature":1}"#,
@@ -130,6 +132,21 @@ fn run_rejects_bad_requests_without_consuming_the_next_line() {
         assert!(reply["error"].is_string(), "{request}: {reply}");
     }
     assert_eq!(replies[invalid.len()]["text"], "hahaha.");
+}
+
+#[test]
+fn run_excludes_line_endings_from_the_request_limit() {
+    let request = r#"{"prompt":"ha ha!","count":4}"#;
+    let limit = 16 * 1024 * 1024;
+    let oversized = request.to_owned() + &" ".repeat(limit + 1 - request.len());
+    let at_limit = &oversized[..limit];
+    for ending in ["\n", "\r\n"] {
+        let input = format!("{at_limit}{ending}{oversized}{ending}{request}");
+        let replies = run_requests(&sample(""), &input);
+        assert_eq!(replies[0]["text"], "hahaha.");
+        assert!(replies[1]["error"].is_string());
+        assert_eq!(replies[2]["text"], "hahaha.");
+    }
 }
 
 #[test]
