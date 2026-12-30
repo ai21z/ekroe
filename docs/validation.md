@@ -74,24 +74,26 @@ cargo run --release --locked -- generate sample/llama/model.safetensors sample/l
 
 ### Independent requests
 
-Start the GPT-2 sample with `run`. The v0.1.0 release predates this
-command.
+Start the GPT-2 sample with `run` (v0.2.0 or later).
 
 ```sh
 cargo run --release --locked -- run sample
 ```
 
-Send the prompt as text, then as IDs.
+Send the same prompt as text and as IDs, with an invalid request in between.
 
 ```jsonl
 {"prompt":"ha ha!","count":4}
+{"count":4}
 {"ids":[1,2,3],"count":4}
 ```
 
-Ekroe replies after each line and exits when you close stdin.
+Ekroe reports the missing input on the second line and answers the third
+request without reloading the model. Close stdin to exit.
 
 ```jsonl
 {"text":"hahaha."}
+{"error":"supply exactly one of prompt or ids"}
 {"ids":[1,1,1,4]}
 ```
 
