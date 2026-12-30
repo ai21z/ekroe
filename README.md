@@ -1,8 +1,12 @@
 ![Ekroe](docs/assets/ekroe-wordmark-dark.png)
 
-*Tiny inference. Pure Rust.*
-
 [![CI](https://github.com/ai21z/ekroe/actions/workflows/ci.yml/badge.svg)](https://github.com/ai21z/ekroe/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/ai21z/ekroe)](https://github.com/ai21z/ekroe/releases/latest)
+[![Apache 2.0 license](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
+[![Windows and Linux](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-555555)](docs/validation.md#local-checks)
+[![Rust 1.101.0](https://img.shields.io/badge/Rust-1.101.0-orange)](rust-toolchain.toml)
+
+[Quick start](#quick-start) · [Experiments](#experiments) · [Benchmarks](docs/benchmarks.md) · [Validation](docs/validation.md)
 
 Ekroe runs language models locally on your CPU. It computes the forward
 pass from scratch in Rust, without machine learning libraries.
