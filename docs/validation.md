@@ -31,14 +31,81 @@ The safetensors tests cover dtypes, alignment, duplicate keys and fields,
 metadata, range coverage, shapes and bounds. The CLI tests in `tests/cli.rs`
 run the binary against `sample/` and `sample/llama/`.
 
+## Sample commands
+
+Run these commands from the repository root. Both models are included.
+To use a release binary, open the extracted folder and replace
+`cargo run --release --locked --` with `./ekroe` on Linux or
+`.\ekroe.exe` in Windows PowerShell.
+
+### GPT-2
+
+Encode `ha ha!`, then generate four tokens from the same prompt.
+The third command reads the prompt IDs from `sample/ids.json`.
+
+```sh
+cargo run --release --locked -- encode sample/tokenizer.json 'ha ha!'
+cargo run --release --locked -- generate-text sample 'ha ha!' sample/tokens.json
+cargo run --release --locked -- generate sample/model.safetensors sample/config.json sample/ids.json sample/tokens.json
+```
+
+Each command prints one JSON value. The generation commands print only
+the new text or IDs.
+
+```text
+[1,2,3]
+"hahaha."
+[1,1,1,4]
+```
+
+### Qwen3
+
+The two-layer Qwen3-style sample in `sample/llama/` takes the same
+prompt IDs. The [quick start](../README.md#quick-start) uses the
+pretrained Qwen3-0.6B checkpoint.
+
+```sh
+cargo run --release --locked -- generate sample/llama/model.safetensors sample/llama/config.json sample/llama/ids.json sample/llama/tokens.json
+```
+
+```json
+[2,4,4,4]
+```
+
+### Independent requests
+
+Start the GPT-2 sample with `run`. The v0.1.0 release predates this
+command.
+
+```sh
+cargo run --release --locked -- run sample
+```
+
+Send the prompt as text, then as IDs.
+
+```jsonl
+{"prompt":"ha ha!","count":4}
+{"ids":[1,2,3],"count":4}
+```
+
+Ekroe replies after each line and exits when you close stdin.
+
+```jsonl
+{"text":"hahaha."}
+{"ids":[1,1,1,4]}
+```
+
 ## Sample logits
 
 The GPT-2 model in `sample/` has random weights, 8-dimensional embeddings,
 2 heads, 1 layer and a 12-token vocabulary.
 
 ```sh
-cargo run --release -- logits sample/model.safetensors sample/config.json sample/ids.json
-# [-0.004482819,0.07773431,-0.019233413,0.07343622,0.0706746,-0.006751338,-0.035331942,0.04374883,-0.11800191,-0.14339525,0.018103,0.033231378]
+cargo run --release --locked -- logits sample/model.safetensors sample/config.json sample/ids.json
+```
+
+```json
+[-0.004482819,0.07773431,-0.019233413,0.07343622,0.0706746,-0.006751338,-0.035331942,0.04374883,-0.11800191,-0.14339525,0.018103,0.033231378]
 ```
 
 The two-layer Qwen3-style model in `sample/llama/` uses RMSNorm, half-split
@@ -46,11 +113,12 @@ RoPE with `head_dim` 4, grouped-query attention and SwiGLU. The sample
 includes q/k/v/o projection biases, q/k norms and a separate `lm_head`.
 
 ```sh
-cargo run --release -- logits sample/llama/model.safetensors sample/llama/config.json sample/llama/ids.json
-# [-2.4824624,-3.378154,0.14083329,-0.084011175,-0.4033228,-2.804176,-1.4524046,-0.9104563,-0.48396945,-1.5194889,-2.5378606,-1.5331166]
+cargo run --release --locked -- logits sample/llama/model.safetensors sample/llama/config.json sample/llama/ids.json
 ```
 
-For the generated IDs, see the [quick start](../README.md#quick-start).
+```json
+[-2.4824624,-3.378154,0.14083329,-0.084011175,-0.4033228,-2.804176,-1.4524046,-0.9104563,-0.48396945,-1.5194889,-2.5378606,-1.5331166]
+```
 
 ## Reference checks
 
