@@ -81,6 +81,79 @@ fn temp_file(name: &str, contents: &str) -> String {
     path.to_str().expect("temp path is UTF-8").to_string()
 }
 
+fn run_requests(dir: &str, input: &str) -> Vec<serde_json::Value> {
+    let out = run_with_stdin(&["run", dir], input);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(out.stderr.is_empty());
+    assert!(out.stdout.ends_with(b"\n"));
+    let replies: Vec<_> = std::str::from_utf8(&out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(replies.len(), input.lines().count());
+    replies
+}
+
+#[test]
+fn run_keeps_sampling_and_special_tokens_local_to_each_request() {
+    let input = r#"{"prompt":"ha ha!","count":1,"temperature":1,"randoms":[0.9]}
+{"ids":[1,2,3],"count":4}
+{"prompt":"ha ha!","count":1,"temperature":1,"top_p":0.1,"randoms":[0.9]}
+{"prompt":"<|endoftext|>","count":1,"literal_specials":true}
+{"prompt":"<|endoftext|>","count":1}
+{"prompt":"ha ha!","count":4}"#;
+    let replies = run_requests(&sample("llama"), input);
+    assert_eq!(replies[0]["text"], "<|endoftext|>");
+    assert_eq!(replies[1]["ids"], serde_json::json!([2, 4, 4, 4]));
+    assert_eq!(replies[2]["text"], " ha");
+    assert!(replies[3]["error"].is_string());
+    assert_eq!(replies[4]["text"], ".");
+    assert_eq!(replies[5]["text"], " ha...");
+}
+
+#[test]
+fn run_rejects_bad_requests_without_consuming_the_next_line() {
+    let invalid = [
+        "{",
+        r#"{"prompt":"ha","ids":[1],"count":1}"#,
+        r#"{"ids":[12],"count":1}"#,
+        r#"{"ids":[1],"count":1,"count":2}"#,
+        r#"{"ids":[1],"count":1,"temprature":1}"#,
+        r#"{"ids":[1],"count":1,"temperature":1}"#,
+        r#"{"ids":[1],"count":1,"temperature":1,"randoms":[1]}"#,
+        r#"{"ids":[1],"count":1,"randoms":[0.5]}"#,
+    ];
+    let input = invalid.join("\r\n") + "\r\n{\"prompt\":\"ha ha!\",\"count\":4}\r\n";
+    let replies = run_requests(&sample(""), &input);
+    for (request, reply) in invalid.iter().zip(&replies) {
+        assert!(reply["error"].is_string(), "{request}: {reply}");
+    }
+    assert_eq!(replies[invalid.len()]["text"], "hahaha.");
+}
+
+#[test]
+fn run_accepts_ids_without_a_tokenizer() {
+    let dir = std::env::temp_dir().join(format!("ekroe-run-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    for file in ["config.json", "model.safetensors"] {
+        fs::copy(sample(file), dir.join(file)).unwrap();
+    }
+    let replies = run_requests(
+        dir.to_str().unwrap(),
+        r#"{"prompt":"ha","count":1}
+{"ids":[1,2,3],"count":4}"#,
+    );
+    fs::remove_dir_all(dir).unwrap();
+    assert!(
+        replies[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("tokenizer.json")
+    );
+    assert_eq!(replies[1]["ids"], serde_json::json!([1, 1, 1, 4]));
+}
+
 #[test]
 fn text_commands_match_sample_ids_and_return_only_the_continuation() {
     for (dir, completion) in [("", "hahaha."), ("llama/", " ha...")] {
@@ -632,6 +705,7 @@ fn rejects_trailing_arguments_before_opening_files() {
         ("block", 4),
         ("logits", 3),
         ("generate", 4),
+        ("run", 1),
         ("--help", 0),
         ("--version", 0),
     ] {

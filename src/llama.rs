@@ -432,8 +432,13 @@ impl Model for LlamaModel {
         self.max_positions
     }
 
-    fn logits(&mut self, ids: &[usize]) -> Result<Vec<f32>> {
+    fn reset(&mut self) {
         self.next_position = None;
+        self.caches.clear();
+    }
+
+    fn logits(&mut self, ids: &[usize]) -> Result<Vec<f32>> {
+        self.reset();
         if ids.is_empty() {
             bail!("ids.json must contain at least one token");
         }
@@ -800,6 +805,7 @@ mod tests {
         let _ = model.logits(&[1, 2]).unwrap();
         let error = model.logits(&[]).unwrap_err().to_string();
         assert!(error.contains("at least one token"), "{error}");
+        assert!(model.caches.is_empty());
         let error = model.step(3).unwrap_err().to_string();
         assert!(error.contains("prior logits call"), "{error}");
     }

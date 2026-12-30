@@ -8,12 +8,6 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-# These short prefixes give OpenBLAS only a few rows per projection.
-os.environ.setdefault("OPENBLAS_NUM_THREADS", "4")
-
-import numpy as np
-from tokenizers import Tokenizer
-
 REVISION = "c1899de289a04d12100db370d81485cdf75e47ca"
 SHA256 = {
     "config.json": "660db3b73d788119c04535e48cf9be5f55bc3100841a718637ae695b442f27dd",
@@ -37,6 +31,8 @@ def check_files(model):
 
 
 def load_weights(path):
+    import numpy as np
+
     weights = {}
     with path.open("rb") as file:
         size = int.from_bytes(file.read(8), "little")
@@ -56,6 +52,8 @@ def load_weights(path):
 
 def predict(ids, weights, config):
     """Compute one greedy choice from the full prefix, without a KV cache."""
+    import numpy as np
+
     n = len(ids)
     heads = config["num_attention_heads"]
     kv_heads = config["num_key_value_heads"]
@@ -112,6 +110,11 @@ def check(label, actual, expected):
 
 
 def main():
+    # These short prefixes give OpenBLAS only a few rows per projection.
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "4")
+    import numpy as np
+    from tokenizers import Tokenizer
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--exe", type=Path, required=True)

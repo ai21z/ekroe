@@ -16,9 +16,9 @@ This time I got Athens. I'd removed a space.
 | `The Capital of Greece is␠` | `100 years` |
 | `The Capital of Greece is` | `␠Athens. The capital` |
 
-The notebook shows the second answer up to the first full stop. Here you
-can see all four generated tokens. The `␠` symbol marks one ordinary ASCII
-space. The commands below use the real space.
+The notebook shows the second answer through the first full stop. Here
+I've kept all four generated tokens. Each `␠` marks one ASCII space.
+The commands below use the actual space.
 
 ## What changed?
 
@@ -101,8 +101,8 @@ array and the space just inside the opening quote before Athens.
 
 The optional [verification script](verify_greece.py) checks the SHA-256
 hashes of all three checkpoint files. It uses Hugging Face Tokenizers to
-check the inputs and decode the IDs from Ekroe's `generate` command.
-It also checks the text from `generate-text`.
+verify the input IDs, then decodes the output of `generate` and compares
+the text with `generate-text`.
 
 NumPy independently computes the next token from the entire sequence so
 far, including its own previous choices. It uses float64 arithmetic and

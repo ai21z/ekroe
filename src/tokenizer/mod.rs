@@ -146,7 +146,6 @@ impl AddedTokens {
 
 pub struct Tokenizer {
     pub profile: Profile,
-    pub literal_specials: bool,
     pub max_decode_bytes: usize,
     split: Regex,
     raw: AddedTokens,
@@ -166,16 +165,16 @@ impl Tokenizer {
         self.pieces.len()
     }
 
-    pub fn encode(&self, mut text: &str) -> Result<Vec<usize>> {
+    pub fn encode(&self, mut text: &str, literal_specials: bool) -> Result<Vec<usize>> {
         let mut ids = Vec::new();
         ids.try_reserve(text.len().div_ceil(4))?;
         let mut chunk = Vec::new();
         while !text.is_empty() {
-            let (plain, raw_id) = self.raw.take(&mut text, self.literal_specials);
+            let (plain, raw_id) = self.raw.take(&mut text, literal_specials);
             let normalized = self.profile.normalize(plain);
             let mut rest = normalized.as_ref();
             while !rest.is_empty() {
-                let (piece, id) = self.normalized.take(&mut rest, self.literal_specials);
+                let (piece, id) = self.normalized.take(&mut rest, literal_specials);
                 self.encode_plain(piece, &mut chunk, &mut ids)?;
                 if let Some(id) = id {
                     ids.push(id);

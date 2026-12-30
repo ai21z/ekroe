@@ -3,9 +3,9 @@
 ## Qwen3-0.6B on a Ryzen 9 9900X
 
 With four threads and BF16 packing, the release CLI generated
-**50.66 tokens/s** after processing the prompt. Packing used more RAM
-and made the first prompt slower. The faster decoding saved time on the
-longer request.
+**50.66 tokens/s** after processing the prompt. Compared with the
+two-thread default, this setup used more RAM and took longer to process
+the first prompt. It finished the longer request sooner.
 
 | Mode | Median tokens/s | Six-run range | Load | First prompt |
 | --- | ---: | ---: | ---: | ---: |
@@ -13,7 +13,8 @@ longer request.
 | Packed, four threads | 50.66 | 49.02–51.82 | 326 ms | 536 ms |
 
 For 32 tokens, the default finished slightly sooner (1.56 s versus
-1.59 s). For 128 tokens, packing cut the time from 4.32 s to 3.64 s.
+1.59 s). For 128 tokens, the packed four-thread run took 3.64 s and
+the two-thread default took 4.32 s.
 Each `generate` command ran once. Timing started at launch, included
 model loading and ended when the process exited. Both modes produced
 the same IDs at each length.

@@ -84,6 +84,23 @@ to text because a single character can span several IDs.
 The model and KV cache work with the same IDs whether they come from the
 tokenizer or `ids.json`.
 
+## Independent requests
+
+An `Engine` owns one model and an optional tokenizer. It can load the
+weights up front or wait until the first text prompt passes tokenization.
+With `run`, one engine reuses the weights and any packed matrices across
+requests. Each call to `generate` or `generate-text` creates a new
+engine.
+
+ID requests use the full model vocabulary and ignore the tokenizer.
+Each text request chooses how to handle special tokens, checks that the
+tokenizer fits the model and creates a fresh decoder. Only IDs the
+tokenizer can decode are eligible for text generation.
+
+Each request supplies its own sampling inputs. When generation finishes
+or returns an error, the model drops the KV rows and clears its position.
+Calling `step` then requires a new prompt.
+
 ## From prompt to logits
 
 `Model::logits` starts a sequence. It clears the per-layer key and value
@@ -199,6 +216,8 @@ Release builds use LTO, one codegen unit and `panic = "abort"`.
 ```
 src/
   main.rs       CLI parsing and command dispatch
+  run.rs        JSON requests and replies over stdin and stdout
+  engine.rs     model loading and independent text and token ID requests
   tokenizer/
     mod.rs      GPT-2 and Qwen tokenization, added tokens, UTF-8 decoding
     loader.rs   tokenizer.json parsing, validation and vocabulary loading

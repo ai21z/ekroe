@@ -266,7 +266,7 @@ impl Bpe {
 }
 
 impl Tokenizer {
-    pub(super) fn parse(data: &[u8]) -> Result<Self> {
+    pub(crate) fn parse(data: &[u8]) -> Result<Self> {
         let file: TokenizerFile = serde_json::from_slice(data)?;
         let profile = file.profile()?;
         file.model.validate()?;
@@ -309,7 +309,6 @@ impl Tokenizer {
         Ok(Self {
             split,
             profile,
-            literal_specials: false,
             max_decode_bytes: 16 * 1024 * 1024,
             raw,
             normalized,

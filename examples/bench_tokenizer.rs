@@ -68,7 +68,7 @@ fn main() -> Result<()> {
     let inputs = cases();
     for (name, text, _) in &inputs {
         let ids = tok
-            .encode(text)
+            .encode(text, false)
             .with_context(|| format!("encoding {name}"))?;
         ensure!(tok.decode(&ids)? == *text, "round trip failed for {name}");
     }
@@ -82,9 +82,9 @@ fn main() -> Result<()> {
     );
     measure("load + drop", 1, || Tokenizer::load(&path))?;
     for (name, text, iterations) in inputs {
-        measure(name, iterations, || tok.encode(black_box(&text)))?;
+        measure(name, iterations, || tok.encode(black_box(&text), false))?;
         if matches!(name, "prompt" | "Rust") {
-            let ids = tok.encode(&text)?;
+            let ids = tok.encode(&text, false)?;
             let (label, runs) = if name == "prompt" {
                 ("decode short", 12000)
             } else {

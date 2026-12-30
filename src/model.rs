@@ -11,6 +11,7 @@ use crate::tensors::Tensor;
 pub trait Model {
     fn vocab_size(&self) -> usize;
     fn max_positions(&self) -> usize;
+    fn reset(&mut self);
     fn logits(&mut self, ids: &[usize]) -> Result<Vec<f32>>;
     fn step(&mut self, token: usize) -> Result<Vec<f32>>;
 }
@@ -76,6 +77,19 @@ pub fn generate_into(
     tokens: &Tokens,
     randoms: &[f64],
     output_vocab: usize,
+    emit: impl FnMut(usize, usize) -> Result<()>,
+) -> Result<()> {
+    let result = generate_request(model, ids, tokens, randoms, output_vocab, emit);
+    model.reset();
+    result
+}
+
+fn generate_request(
+    model: &mut dyn Model,
+    ids: &[usize],
+    tokens: &Tokens,
+    randoms: &[f64],
+    output_vocab: usize,
     mut emit: impl FnMut(usize, usize) -> Result<()>,
 ) -> Result<()> {
     validate_generation(model, ids, tokens)?;
@@ -128,6 +142,10 @@ mod tests {
     }
 
     impl Model for StubModel {
+        fn reset(&mut self) {
+            self.next_position = None;
+        }
+
         fn vocab_size(&self) -> usize {
             3
         }
@@ -184,6 +202,7 @@ mod tests {
         let generated = generate(&mut model, &[0, 1], &tokens, &[], 3).unwrap();
         assert_eq!(generated, vec![1, 1, 1]);
         assert_eq!(model.positions_seen, vec![2, 3]);
+        assert!(model.step(1).is_err());
     }
 
     #[test]
@@ -196,6 +215,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.to_string(), "output limit");
         assert!(model.positions_seen.is_empty());
+        assert!(model.step(1).is_err());
     }
 
     #[test]
@@ -238,10 +258,12 @@ mod tests {
     #[test]
     fn generate_zero_tokens_returns_empty_without_running() {
         let mut model = stub(vec![0.0, 0.0, 0.0]);
+        model.logits(&[0]).unwrap();
         let tokens = parse_tokens(r#"{"count": 0}"#).unwrap();
         let generated = generate(&mut model, &[0, 1], &tokens, &[], 3).unwrap();
         assert!(generated.is_empty());
         assert!(model.positions_seen.is_empty());
+        assert!(model.step(1).is_err());
     }
 
     #[test]
@@ -258,11 +280,13 @@ mod tests {
     #[test]
     fn generate_rejects_empty_prompt() {
         let mut model = stub(vec![0.0, 0.0, 0.0]);
+        model.logits(&[0]).unwrap();
         let tokens = parse_tokens(r#"{"count": 1}"#).unwrap();
         let error = generate(&mut model, &[], &tokens, &[0.0], 3)
             .unwrap_err()
             .to_string();
         assert!(error.contains("at least one token"), "{error}");
+        assert!(model.step(1).is_err());
     }
 
     #[test]

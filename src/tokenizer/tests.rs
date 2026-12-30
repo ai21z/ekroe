@@ -30,7 +30,7 @@ fn new_added_tokens_must_follow_id_order() {
         added(13, "<two>", false, true)
     ]);
     let tok = parse(&file).unwrap();
-    assert_eq!(tok.encode("<one><two>").unwrap(), [12, 13]);
+    assert_eq!(tok.encode("<one><two>", false).unwrap(), [12, 13]);
     file["added_tokens"].as_array_mut().unwrap().swap(0, 2);
     assert!(parse(&file).is_err());
 }
@@ -48,9 +48,9 @@ fn raw_added_tokens_take_precedence_even_when_they_start_later() {
             added(16, "ah!", true, false)
         ]);
         let tok = parse(&file).unwrap();
-        assert_eq!(tok.encode("ha!").unwrap(), [5, 13]);
-        assert_eq!(tok.encode("ah!").unwrap(), [15, 3]);
-        assert_eq!(tok.encode("ha.ha!ha.").unwrap(), [14, 5, 13, 14]);
+        assert_eq!(tok.encode("ha!", false).unwrap(), [5, 13]);
+        assert_eq!(tok.encode("ah!", false).unwrap(), [15, 3]);
+        assert_eq!(tok.encode("ha.ha!ha.", false).unwrap(), [14, 5, 13, 14]);
     }
 }
 
@@ -62,7 +62,10 @@ fn qwen_normalizes_only_unmatched_spans_and_keeps_original_decode_pieces() {
         added(12, "e\u{301}.", false, false)
     ]);
     let tok = parse(&file).unwrap();
-    assert_eq!(tok.encode("é!e\u{301}.e\u{301}!").unwrap(), [11, 12, 11]);
+    assert_eq!(
+        tok.encode("é!e\u{301}.e\u{301}!", false).unwrap(),
+        [11, 12, 11]
+    );
     assert_eq!(tok.decode(&[11, 12]).unwrap(), "e\u{301}!e\u{301}.");
     file["added_tokens"][1] = added(12, "é!", true, false);
     assert!(
@@ -99,11 +102,10 @@ fn literal_specials_still_recognizes_ordinary_added_tokens() {
             added(12, "ha!", normalized, true),
             added(13, "<think>", normalized, false)
         ]);
-        let mut tok = parse(&file).unwrap();
+        let tok = parse(&file).unwrap();
         let text = "ha!<think>ha!";
-        assert_eq!(tok.encode(text).unwrap(), [12, 13, 12]);
-        tok.literal_specials = true;
-        assert_eq!(tok.encode(text).unwrap(), [1, 3, 13, 1, 3]);
+        assert_eq!(tok.encode(text, false).unwrap(), [12, 13, 12]);
+        assert_eq!(tok.encode(text, true).unwrap(), [1, 3, 13, 1, 3]);
         assert_eq!(tok.decode(&[12, 13, 12]).unwrap(), text);
     }
 }
@@ -118,12 +120,11 @@ fn literal_specials_skip_overlapping_matches_without_splitting_plain_text() {
             added(12, "ha!", normalized, true),
             added(13, "a!", normalized, false)
         ]);
-        let mut tok = parse(&file).unwrap();
-        assert_eq!(tok.encode(" ha!a!").unwrap(), [0, 12, 13]);
-        tok.literal_specials = true;
-        assert_eq!(tok.encode("ha!").unwrap(), [1, 3]);
-        assert_eq!(tok.encode("ha!ha!").unwrap(), [1, 3, 1, 3]);
-        assert_eq!(tok.encode(" ha!a!").unwrap(), [2, 3, 13]);
+        let tok = parse(&file).unwrap();
+        assert_eq!(tok.encode(" ha!a!", false).unwrap(), [0, 12, 13]);
+        assert_eq!(tok.encode("ha!", true).unwrap(), [1, 3]);
+        assert_eq!(tok.encode("ha!ha!", true).unwrap(), [1, 3, 1, 3]);
+        assert_eq!(tok.encode(" ha!a!", true).unwrap(), [2, 3, 13]);
     }
 }
 
@@ -145,10 +146,9 @@ fn shared_prefix_skips_false_starts_and_overlaps_but_keeps_adjacent_tokens() {
 fn literal_raw_specials_still_go_through_normalized_matching() {
     let mut file: Value = serde_json::from_slice(QW).unwrap();
     file["added_tokens"] = json!([added(11, "ha!", false, true), added(12, "a!", true, false)]);
-    let mut tok = parse(&file).unwrap();
-    assert_eq!(tok.encode("ha!").unwrap(), [11]);
-    tok.literal_specials = true;
-    assert_eq!(tok.encode("ha!").unwrap(), [5, 12]);
+    let tok = parse(&file).unwrap();
+    assert_eq!(tok.encode("ha!", false).unwrap(), [11]);
+    assert_eq!(tok.encode("ha!", true).unwrap(), [5, 12]);
 }
 
 #[test]
@@ -193,9 +193,9 @@ fn whitespace_digits_and_special_tokens_use_checkpoint_rules() {
         (QW, [1, 8, 1, 0, 2, 3, 9, 9, 11]),
     ] {
         let tok = Tokenizer::parse(file).unwrap();
-        assert_eq!(tok.encode(text).unwrap(), expected);
+        assert_eq!(tok.encode(text, false).unwrap(), expected);
         assert_eq!(tok.decode(&expected).unwrap(), text);
-        assert!(tok.encode("").unwrap().is_empty());
+        assert!(tok.encode("", false).unwrap().is_empty());
         assert_eq!(tok.decode(&[]).unwrap(), "");
     }
 }
@@ -204,9 +204,9 @@ fn whitespace_digits_and_special_tokens_use_checkpoint_rules() {
 fn two_byte_chunks_merge_only_when_the_pair_is_ranked() {
     for data in [GPT, QW] {
         let tok = Tokenizer::parse(data).unwrap();
-        assert_eq!(tok.encode("ha!ah").unwrap(), [1, 3, 6, 5]);
+        assert_eq!(tok.encode("ha!ah", false).unwrap(), [1, 3, 6, 5]);
         assert!(
-            tok.encode("hz")
+            tok.encode("hz", false)
                 .unwrap_err()
                 .to_string()
                 .contains("missing byte 122")
@@ -227,13 +227,13 @@ fn merges_cross_the_direct_lookup_boundary_on_either_side() {
     file["added_tokens"] = json!([]);
     file["model"] = json!({"vocab": vocab, "merges": ["h a", "ha h", "a ha", "ha ha"]});
     let tok = parse(&file).unwrap();
-    assert_eq!(tok.encode("h").unwrap(), [255]);
-    assert_eq!(tok.encode("ha").unwrap(), [256]);
-    assert_eq!(tok.encode("hah").unwrap(), [257]);
-    assert_eq!(tok.encode("aha").unwrap(), [258]);
-    assert_eq!(tok.encode("haha").unwrap(), [259]);
-    assert_eq!(tok.encode(&"hah".repeat(12)).unwrap(), [257; 12]);
-    assert_eq!(tok.encode(&"ha".repeat(18)).unwrap(), [259; 9]);
+    assert_eq!(tok.encode("h", false).unwrap(), [255]);
+    assert_eq!(tok.encode("ha", false).unwrap(), [256]);
+    assert_eq!(tok.encode("hah", false).unwrap(), [257]);
+    assert_eq!(tok.encode("aha", false).unwrap(), [258]);
+    assert_eq!(tok.encode("haha", false).unwrap(), [259]);
+    assert_eq!(tok.encode(&"hah".repeat(12), false).unwrap(), [257; 12]);
+    assert_eq!(tok.encode(&"ha".repeat(18), false).unwrap(), [259; 9]);
 }
 
 #[test]
@@ -245,8 +245,8 @@ fn rank_wins_over_position_and_overlapping_pairs_merge_once() {
         "merges": ["b a", "a b", "a a"]
     });
     let tok = parse(&file).unwrap();
-    assert_eq!(tok.encode("ababab").unwrap(), [0, 3, 3, 1]);
-    assert_eq!(tok.encode("aaaaa").unwrap(), [4, 4, 0]);
+    assert_eq!(tok.encode("ababab", false).unwrap(), [0, 3, 3, 1]);
+    assert_eq!(tok.encode("aaaaa", false).unwrap(), [4, 4, 0]);
 }
 
 #[test]
@@ -263,7 +263,7 @@ fn unicode_normalization_and_utf8_split_across_tokens() {
             "merges": ["ä ¸", "ä¸ Ń"]
         });
         let tok = parse(&file).unwrap();
-        assert_eq!(tok.encode("e\u{301}👋中").unwrap(), expected);
+        assert_eq!(tok.encode("e\u{301}👋中", false).unwrap(), expected);
         assert_eq!(tok.decode(&expected).unwrap(), decoded);
         assert_eq!(tok.decode(&[5, 6, 7]).unwrap(), "\u{fffd}");
     }
@@ -281,7 +281,7 @@ fn added_tokens_match_leftmost_longest_before_bpe() {
         tokens.push(token);
     }
     let tok = parse(&file).unwrap();
-    assert_eq!(tok.encode("ha<think><t!").unwrap(), [1, 13, 12, 3]);
+    assert_eq!(tok.encode("ha<think><t!", false).unwrap(), [1, 13, 12, 3]);
     assert_eq!(tok.decode(&[13, 12]).unwrap(), "<think><t");
 }
 
@@ -301,10 +301,10 @@ fn newly_created_pairs_compete_before_the_next_merge() {
         "merges": ["aa a", "a a"]
     });
     let tok = parse(&file).unwrap();
-    assert_eq!(tok.encode("aaaa").unwrap(), [2, 0]);
+    assert_eq!(tok.encode("aaaa", false).unwrap(), [2, 0]);
     let mut expected = vec![2; 100];
     expected.push(1);
-    assert_eq!(tok.encode(&"a".repeat(302)).unwrap(), expected);
+    assert_eq!(tok.encode(&"a".repeat(302), false).unwrap(), expected);
 }
 
 #[test]
@@ -328,10 +328,10 @@ fn consecutive_chunks_keep_short_and_long_merge_results_separate() {
     .concat();
     for data in [GPT, QW] {
         let tok = Tokenizer::parse(data).unwrap();
-        assert_eq!(tok.encode(&text).unwrap(), expected);
+        assert_eq!(tok.encode(&text, false).unwrap(), expected);
         assert_eq!(tok.decode(&expected).unwrap(), text);
         assert!(
-            tok.encode(&"z".repeat(33))
+            tok.encode(&"z".repeat(33), false)
                 .unwrap_err()
                 .to_string()
                 .contains("missing byte 122")
@@ -379,7 +379,11 @@ fn both_merge_paths_match_one_pair_at_a_time() {
                 slow[i] = merged;
                 slow.remove(i + 1);
             }
-            assert_eq!(tok.encode(&text).unwrap(), slow, "encoding length {n}");
+            assert_eq!(
+                tok.encode(&text, false).unwrap(),
+                slow,
+                "encoding length {n}"
+            );
         }
     }
 }
@@ -396,7 +400,7 @@ fn qwen_normalization_matches_tokenizers_0_22_2() {
         ("\u{11384}\u{113bb}", "\u{11384}\u{113bb}"),
         ("\u{1100}\u{1161}", "가"),
     ] {
-        let ids = tok.encode(text).unwrap();
+        let ids = tok.encode(text, false).unwrap();
         assert_eq!(ids, expected.bytes().map(usize::from).collect::<Vec<_>>());
         assert_eq!(tok.decode(&ids).unwrap(), expected);
     }
@@ -448,7 +452,7 @@ fn ascii_prefix_keeps_word_boundaries() {
                 tok.encode_chunk(piece.unwrap().as_str(), &mut chunk, &mut expected)
                     .unwrap();
             }
-            assert_eq!(tok.encode(text).unwrap(), expected, "{text:?}");
+            assert_eq!(tok.encode(text, false).unwrap(), expected, "{text:?}");
         }
     }
 }
