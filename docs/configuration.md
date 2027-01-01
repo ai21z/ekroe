@@ -270,6 +270,15 @@ You can set it at the top level, in `rope_parameters` or in `rope_scaling`.
 If you set it more than once, the values must agree. Ekroe rejects
 unknown RoPE settings, conflicting type aliases and non-default variants.
 
+Ekroe pairs each dimension in the first half of a head with the
+corresponding dimension in the second half. Omit `rope_interleaved` or
+set it to `false`.
+
+A nonempty `rope_scaling` object without `rope_theta` uses the top-level
+value or `10000` if you omit it. If `rope_parameters.rope_theta` differs
+from that value, Ekroe rejects the config. To keep the intended value,
+set `rope_theta` at the top level and remove any redundant RoPE settings.
+
 Only `1.0` is valid for `partial_rotary_factor` in any of those locations.
 Ekroe uses exact JSON float round-tripping and checks the factor and
 `rope_theta` in `f64` before narrowing to `f32`. A value just below `1.0`

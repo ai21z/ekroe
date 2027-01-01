@@ -223,6 +223,7 @@ pub fn parse_config(text: &str) -> Result<ModelConfig> {
             bail!("config.json: unsupported hidden_act {act}, expected silu or swish");
         }
         require_setting(&value, "mlp_bias", json!(false))?;
+        require_setting(&value, "rope_interleaved", json!(false))?;
         let raw: RawLlamaConfig = serde_json::from_value(value).context(
             "config.json is not a valid Llama/Qwen config (needs hidden_size, num_attention_heads, num_hidden_layers, intermediate_size)",
         )?;
@@ -425,7 +426,17 @@ fn resolve_rope_theta(raw: &RawLlamaConfig) -> Result<f32> {
     }
     resolve_rope_object(raw.rope_parameters.as_ref(), "rope_parameters", &mut theta)?;
     resolve_rope_object(raw.rope_scaling.as_ref(), "rope_scaling", &mut theta)?;
-    let theta = theta.unwrap_or(10_000.0);
+    let fallback = raw.rope_theta.unwrap_or(10_000.0);
+    let theta = theta.unwrap_or(fallback);
+    if theta != fallback
+        && let Some(scaling) = raw.rope_scaling.as_ref().and_then(Value::as_object)
+        && !scaling.is_empty()
+        && !scaling.contains_key("rope_theta")
+    {
+        bail!(
+            "config.json: ambiguous rope_theta: rope_parameters sets {theta} but rope_scaling defaults to {fallback}"
+        );
+    }
     let narrowed = theta as f32;
     if !narrowed.is_finite() || narrowed <= 0.0 {
         bail!("config.json: rope_theta is out of range for f32: {theta}");
@@ -842,6 +853,50 @@ mod tests {
             panic!("expected a Llama config");
         };
         assert_eq!(config.rope_theta, 64.0);
+    }
+
+    #[test]
+    fn parse_config_checks_rope_scaling_defaults() {
+        let custom = json!({"rope_theta": 1_000_000});
+        let default = json!({"rope_type": "default"});
+        let parse = |parameters: &Value, scaling: &Value, top: Option<u32>| {
+            let mut config = json!({
+                "hidden_size": 8, "num_attention_heads": 4, "num_hidden_layers": 1,
+                "intermediate_size": 4, "rope_parameters": parameters, "rope_scaling": scaling
+            });
+            if let Some(theta) = top {
+                config["rope_theta"] = json!(theta);
+            }
+            parse_config(&config.to_string())
+        };
+        let error = parse(&custom, &default, None).unwrap_err().to_string();
+        assert!(error.contains("ambiguous rope_theta"), "{error}");
+
+        for (parameters, scaling, top, expected) in [
+            (&json!({"rope_theta": 10_000}), &default, None, 10_000.0),
+            (&custom, &json!({}), None, 1_000_000.0),
+            (&default, &custom, None, 1_000_000.0),
+            (&custom, &custom, None, 1_000_000.0),
+            (&custom, &default, Some(1_000_000), 1_000_000.0),
+        ] {
+            let ModelConfig::Llama(config) = parse(parameters, scaling, top).unwrap() else {
+                panic!("expected a Llama config");
+            };
+            assert_eq!(config.rope_theta, expected);
+        }
+    }
+
+    #[test]
+    fn parse_config_rejects_interleaved_rope() {
+        let mut config: Value =
+            serde_json::from_str(include_str!("../sample/llama/config.json")).unwrap();
+        config["rope_interleaved"] = json!(false);
+        parse_config(&config.to_string()).unwrap();
+        for value in [json!(true), json!("false"), Value::Null] {
+            config["rope_interleaved"] = value;
+            let error = parse_config(&config.to_string()).unwrap_err().to_string();
+            assert!(error.contains("rope_interleaved"), "{error}");
+        }
     }
 
     #[test]

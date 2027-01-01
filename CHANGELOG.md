@@ -12,6 +12,9 @@ which parts of the CLI are public.
   versions ignored this field and always used causal attention.
 - Reject conflicting GPT-2 settings in `config.json`. For example, Ekroe
   used to read `n_head` and ignore a different `num_attention_heads` value.
+- Reject Llama and Qwen configs when `rope_scaling` and `rope_parameters`
+  imply different values for `rope_theta`. Ekroe also rejects interleaved
+  RoPE, which earlier versions silently ignored.
 
 ## 0.2.0 - 2026-12-30
 
