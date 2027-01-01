@@ -6,6 +6,11 @@ which parts of the CLI are public.
 
 ## Unreleased
 
+### Fixed
+
+- Reject `is_causal` values other than `true` in `config.json`. Earlier
+  versions ignored this field and always used causal attention.
+
 ## 0.2.0 - 2026-12-30
 
 ### Added

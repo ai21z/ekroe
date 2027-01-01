@@ -179,6 +179,7 @@ pub fn parse_config(text: &str) -> Result<ModelConfig> {
             "config.json: cannot detect architecture (expected n_embd for GPT-2 or hidden_size for Llama/Qwen)"
         ),
     };
+    require_setting(&value, "is_causal", json!(true))?;
     if gpt2 {
         require_setting(&value, "layer_norm_epsilon", json!(1e-5))?;
         require_setting(&value, "scale_attn_weights", json!(true))?;
@@ -543,6 +544,23 @@ mod tests {
                         .to_string()
                         .contains(key)
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn config_rejects_noncausal_and_malformed_attention_settings() {
+        for src in [
+            include_str!("../sample/config.json"),
+            include_str!("../sample/llama/config.json"),
+        ] {
+            let mut config: Value = serde_json::from_str(src).unwrap();
+            config["is_causal"] = json!(true);
+            parse_config(&config.to_string()).unwrap();
+            for value in [json!(false), json!("true"), Value::Null] {
+                config["is_causal"] = value;
+                let error = parse_config(&config.to_string()).unwrap_err();
+                assert!(error.to_string().contains("is_causal"), "{error}");
             }
         }
     }

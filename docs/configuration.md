@@ -210,6 +210,8 @@ It rejects unknown model types, Mistral and mixture-of-experts configs.
 Keys must be unique at the top level and within each RoPE object.
 The configured layer count must match the checkpoint.
 
+Ekroe supports only causal attention. Omit `is_causal` or set it to `true`.
+
 ### GPT-2
 
 Set `n_embd`, `n_head` and `n_layer`. The embedding width must be positive
