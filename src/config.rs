@@ -147,7 +147,7 @@ fn require_setting(config: &Value, key: &str, supported: Value) -> Result<()> {
 }
 
 pub fn parse_config(text: &str) -> Result<ModelConfig> {
-    let ConfigObject(value) =
+    let ConfigObject(mut value) =
         serde_json::from_str(text).map_err(|e| anyhow::anyhow!("invalid config.json: {e}"))?;
     let model_type = value
         .get("model_type")
@@ -193,6 +193,21 @@ pub fn parse_config(text: &str) -> Result<ModelConfig> {
             bail!(
                 "config.json: unsupported activation_function {act}, expected gelu_new or gelu_pytorch_tanh"
             );
+        }
+        for (name, alias) in [
+            ("n_embd", "hidden_size"),
+            ("n_head", "num_attention_heads"),
+            ("n_layer", "num_hidden_layers"),
+            ("n_positions", "max_position_embeddings"),
+        ] {
+            let Some(other) = value.get(alias) else {
+                continue;
+            };
+            match value.get(name) {
+                Some(v) if v != other => bail!("config.json: conflicting {name} and {alias}"),
+                None => value[name] = other.clone(),
+                _ => {}
+            }
         }
         let config: Gpt2Config = serde_json::from_value(value)
             .context("config.json is not a valid GPT-2 config (needs n_embd, n_head, n_layer)")?;
@@ -597,6 +612,44 @@ mod tests {
         };
         assert_eq!(minimal.n_positions, None);
         assert_eq!(minimal.vocab_size, None);
+    }
+
+    #[test]
+    fn gpt2_rejects_conflicting_aliases_in_either_order() {
+        let fields = r#""n_embd":8,"n_head":2,"n_layer":1,"n_positions":16"#;
+        for (name, alias) in [
+            ("n_embd", "hidden_size"),
+            ("n_head", "num_attention_heads"),
+            ("n_layer", "num_hidden_layers"),
+            ("n_positions", "max_position_embeddings"),
+        ] {
+            let other = format!(r#""{alias}":4"#);
+            for pair in [format!("{fields},{other}"), format!("{other},{fields}")] {
+                let error = parse_config(&format!("{{{pair}}}"))
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains(name) && error.contains(alias), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn gpt2_accepts_aliases_alone_or_with_matching_fields() {
+        let aliases = r#""hidden_size":8,"num_attention_heads":2,
+                         "num_hidden_layers":1,"max_position_embeddings":16"#;
+        for fields in [
+            r#""model_type":"gpt2""#,
+            r#""n_embd":8,"n_head":2,"n_layer":1,"n_positions":16"#,
+        ] {
+            let text = format!("{{{fields},{aliases}}}");
+            let ModelConfig::Gpt2(config) = parse_config(&text).unwrap() else {
+                panic!("expected a GPT-2 config");
+            };
+            assert_eq!(config.n_embd, 8);
+            assert_eq!(config.n_head, 2);
+            assert_eq!(config.n_layer, 1);
+            assert_eq!(config.n_positions, Some(16));
+        }
     }
 
     #[test]

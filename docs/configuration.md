@@ -214,9 +214,21 @@ Ekroe supports only causal attention. Omit `is_causal` or set it to `true`.
 
 ### GPT-2
 
-Set `n_embd`, `n_head` and `n_layer`. The embedding width must be positive
-and divisible by the number of heads. If you include `n_positions` or
-`vocab_size`, they must match the corresponding embedding tables.
+Set the embedding width, head count and layer count. You can use either
+name in each row. If you supply both names, their values must match.
+
+| Setting | GPT-2 name | Alias |
+| --- | --- | --- |
+| Embedding width | `n_embd` | `hidden_size` |
+| Attention heads | `n_head` | `num_attention_heads` |
+| Layers | `n_layer` | `num_hidden_layers` |
+| Positions (optional) | `n_positions` | `max_position_embeddings` |
+
+If you use `hidden_size` without `n_embd`, set `model_type` to `"gpt2"`.
+
+The embedding width must be positive and divisible by the number of
+heads. If you include `n_positions` or `vocab_size`, they must match the
+corresponding embedding tables.
 If you set `n_inner`, it must match the positive MLP intermediate width
 in every layer. Omit it or use `null` to infer the width from the weights.
 

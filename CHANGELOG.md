@@ -10,6 +10,8 @@ which parts of the CLI are public.
 
 - Reject `is_causal` values other than `true` in `config.json`. Earlier
   versions ignored this field and always used causal attention.
+- Reject conflicting GPT-2 settings in `config.json`. For example, Ekroe
+  used to read `n_head` and ignore a different `num_attention_heads` value.
 
 ## 0.2.0 - 2026-12-30
 
