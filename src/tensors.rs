@@ -624,23 +624,45 @@ pub fn check_layer_indices(
     Ok(())
 }
 
-pub fn expect_shape(
-    tensors: &HashMap<String, Tensor>,
-    name: &str,
-    expected: &[usize],
-) -> Result<()> {
-    let tensor = tensor(tensors, name)?;
-    let shape: Vec<u64> = expected
-        .iter()
-        .map(|&dim| u64::try_from(dim).context("expected dimension does not fit in u64"))
-        .collect::<Result<Vec<_>>>()?;
-    if tensor.shape != shape {
-        bail!(
-            "{name} has shape {:?} but expected {expected:?}",
-            tensor.shape
-        );
+pub struct TensorChecks<'a> {
+    remaining: HashMap<&'a str, &'a Tensor>,
+}
+
+impl<'a> TensorChecks<'a> {
+    pub fn new(tensors: &'a HashMap<String, Tensor>) -> Self {
+        Self {
+            remaining: tensors.iter().map(|(name, t)| (name.as_str(), t)).collect(),
+        }
     }
-    Ok(())
+
+    pub fn take(&mut self, name: &str) -> Result<&'a Tensor> {
+        self.remaining
+            .remove(name)
+            .with_context(|| format!("missing {name}"))
+    }
+
+    pub fn expect_shape(&mut self, name: &str, expected: &[usize]) -> Result<&'a Tensor> {
+        let tensor = self.take(name)?;
+        if !tensor
+            .shape
+            .iter()
+            .copied()
+            .eq(expected.iter().map(|&dim| dim as u64))
+        {
+            bail!(
+                "{name} has shape {:?} but expected {expected:?}",
+                tensor.shape
+            );
+        }
+        Ok(tensor)
+    }
+
+    pub fn finish(self) -> Result<()> {
+        if let Some(name) = self.remaining.into_keys().min() {
+            bail!("unsupported tensor {name}");
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

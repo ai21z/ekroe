@@ -48,6 +48,7 @@ pub struct LlamaConfig {
     pub tie_word_embeddings: Option<bool>,
     pub attention_bias: Option<bool>,
     pub model_type: Option<String>,
+    pub declared_architecture: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -146,6 +147,23 @@ fn require_setting(config: &Value, key: &str, supported: Value) -> Result<()> {
     Ok(())
 }
 
+fn declared_model_type(config: &Value) -> Result<Option<&'static str>> {
+    let Some(names) = config.get("architectures").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let Some([name]) = names.as_array().map(Vec::as_slice) else {
+        bail!("config.json: architectures must list exactly one supported model class");
+    };
+    let kind = match name.as_str() {
+        Some("GPT2LMHeadModel") => "gpt2",
+        Some("LlamaForCausalLM") => "llama",
+        Some("Qwen2ForCausalLM") => "qwen2",
+        Some("Qwen3ForCausalLM") => "qwen3",
+        _ => bail!("config.json: unsupported model class {name} in architectures"),
+    };
+    Ok(Some(kind))
+}
+
 pub fn parse_config(text: &str) -> Result<ModelConfig> {
     let ConfigObject(mut value) =
         serde_json::from_str(text).map_err(|e| anyhow::anyhow!("invalid config.json: {e}"))?;
@@ -164,9 +182,6 @@ pub fn parse_config(text: &str) -> Result<ModelConfig> {
         );
     }
     reject_moe(&value, kind)?;
-    if kind != Some("gpt2") {
-        reject_sliding_window(&value, kind)?;
-    }
     let gpt2 = match kind {
         Some("gpt2") => true,
         Some(t) if LLAMA_MODEL_TYPES.contains(&t) => false,
@@ -179,6 +194,30 @@ pub fn parse_config(text: &str) -> Result<ModelConfig> {
             "config.json: cannot detect architecture (expected n_embd for GPT-2 or hidden_size for Llama/Qwen)"
         ),
     };
+    let declared = declared_model_type(&value)?;
+    if let Some(family) = declared {
+        let compatible = match kind {
+            None => gpt2 == (family == "gpt2"),
+            Some("qwen2_5" | "qwen2.5") => family == "qwen2",
+            Some(t) => t == family,
+        };
+        if !compatible {
+            let detected = kind.unwrap_or(if gpt2 { "gpt2" } else { "Llama/Qwen" });
+            bail!("config.json: architectures specifies {family} but the model is {detected}");
+        }
+    }
+    let kind = declared.or(kind);
+    if kind != Some("gpt2") {
+        reject_sliding_window(&value, kind)?;
+    }
+    for key in ["quantization_config", "quantization", "quant_method"] {
+        if value.get(key).is_some_and(|v| !v.is_null()) {
+            bail!("config.json: {key} is set but quantized models are not supported");
+        }
+    }
+    for key in ["load_in_4bit", "load_in_8bit"] {
+        require_setting(&value, key, json!(false))?;
+    }
     require_setting(&value, "is_causal", json!(true))?;
     if gpt2 {
         require_setting(&value, "layer_norm_epsilon", json!(1e-5))?;
@@ -227,7 +266,11 @@ pub fn parse_config(text: &str) -> Result<ModelConfig> {
         let raw: RawLlamaConfig = serde_json::from_value(value).context(
             "config.json is not a valid Llama/Qwen config (needs hidden_size, num_attention_heads, num_hidden_layers, intermediate_size)",
         )?;
-        Ok(ModelConfig::Llama(resolve_llama(raw, kind)?))
+        Ok(ModelConfig::Llama(resolve_llama(
+            raw,
+            kind,
+            declared.is_some(),
+        )?))
     }
 }
 
@@ -330,7 +373,11 @@ fn reject_sliding_window(value: &serde_json::Value, model_type: Option<&str>) ->
     Ok(())
 }
 
-fn resolve_llama(raw: RawLlamaConfig, model_type: Option<&str>) -> Result<LlamaConfig> {
+fn resolve_llama(
+    raw: RawLlamaConfig,
+    model_type: Option<&str>,
+    declared_architecture: bool,
+) -> Result<LlamaConfig> {
     if raw.hidden_size == 0 {
         bail!("config.json: hidden_size must be greater than 0");
     }
@@ -400,6 +447,7 @@ fn resolve_llama(raw: RawLlamaConfig, model_type: Option<&str>) -> Result<LlamaC
         tie_word_embeddings: raw.tie_word_embeddings,
         attention_bias: raw.attention_bias,
         model_type: model_type.map(str::to_owned),
+        declared_architecture,
     })
 }
 
@@ -531,6 +579,25 @@ fn resolve_rope_object(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_rejects_unsupported_model_declarations() {
+        let config: Value =
+            serde_json::from_str(include_str!("../sample/llama/config.json")).unwrap();
+        for (key, value) in [
+            ("architectures", json!(["LlamaForCausalLM"])),
+            ("architectures", json!(["Qwen3ForSequenceClassification"])),
+            ("architectures", json!(["Qwen3ForCausalLM", "Other"])),
+            ("architectures", json!("Qwen3ForCausalLM")),
+            ("quantization_config", json!({"quant_method": "gptq"})),
+            ("load_in_4bit", json!(true)),
+        ] {
+            let mut changed = config.clone();
+            changed[key] = value;
+            let error = parse_config(&changed.to_string()).unwrap_err().to_string();
+            assert!(error.contains(key), "{error}");
+        }
+    }
 
     #[test]
     fn config_rejects_duplicate_fields_and_unsupported_math() {

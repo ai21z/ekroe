@@ -210,6 +210,25 @@ It rejects unknown model types, Mistral and mixture-of-experts configs.
 Keys must be unique at the top level and within each RoPE object.
 The configured layer count must match the checkpoint.
 
+If you supply `architectures`, list one class that matches the model.
+Omitting the field or setting it to `null` keeps the legacy behavior.
+
+| Class | `model_type` |
+| --- | --- |
+| `GPT2LMHeadModel` | `gpt2` |
+| `LlamaForCausalLM` | `llama` |
+| `Qwen2ForCausalLM` | `qwen2`, `qwen2_5` or `qwen2.5` |
+| `Qwen3ForCausalLM` | `qwen3` |
+
+Ekroe rejects quantized models. Use the original floating-point checkpoint
+if the config sets `quantization_config`, `quantization` or `quant_method`,
+or enables `load_in_4bit` or `load_in_8bit`.
+
+When loading a model, Ekroe checks every tensor. Layer numbers start at
+`0` and have no sign or leading zeros. Unexpected tensors such as
+`lm_head.bias` stop the load. Use `inspect` to list the tensors even if
+Ekroe can't run the model.
+
 Ekroe supports only causal attention. Omit `is_causal` or set it to `true`.
 
 ### GPT-2
@@ -237,6 +256,11 @@ with epsilon `1e-5`, scaled self-attention and tied output weights.
 It rejects settings that change these choices, including inverse layer
 scaling, upcast attention and cross-attention.
 
+Older GPT-2 checkpoints can include a causal mask in `h.{i}.attn.bias`.
+Ekroe checks its shape and values. If the file includes `lm_head.weight`,
+it must match the shape of `wte.weight`. GPT-2 always uses `wte.weight`
+for output.
+
 ### Llama and Qwen
 
 Set `hidden_size`, `num_attention_heads`, `num_hidden_layers` and
@@ -244,8 +268,14 @@ Set `hidden_size`, `num_attention_heads`, `num_hidden_layers` and
 also sets an explicit `head_dim`.
 
 The MLP uses SiLU (`silu` or `swish`) and has no biases. Each layer must
-include both query and key normalization weights or neither. Qwen3
-checkpoints must include them in every layer or omit them entirely.
+include both query and key normalization weights or neither.
+
+`Qwen3ForCausalLM` requires both weights in every layer. If they're
+missing, check that the weights and config come from the same checkpoint.
+Legacy `qwen3` configs without a declared class may omit both weights in
+every layer. `LlamaForCausalLM` and `Qwen2ForCausalLM` reject these weights.
+
+`Qwen2ForCausalLM` requires biases on Q, K and V only.
 
 | Optional field | Meaning |
 | --- | --- |
@@ -254,7 +284,7 @@ checkpoints must include them in every layer or omit them entirely.
 | `rms_norm_eps` | Defaults to `1e-6`. Must be finite and positive. |
 | `max_position_embeddings` | Limits the number of positions the model can process. |
 | `vocab_size` | Must match the number of token embeddings. |
-| `attention_bias` | For `llama` and `qwen3`, `true` requires all four projection biases in every layer and `false` forbids them. Omit the flag to infer biases from the weights. Qwen2 can have biases on Q, K and V alone. |
+| `attention_bias` | For `llama` and `qwen3`, `true` requires all four projection biases in every layer and `false` forbids them. If omitted, Ekroe uses `false` for a declared class and infers biases from the weights for legacy configs. |
 
 ### Output weights
 

@@ -15,6 +15,9 @@ which parts of the CLI are public.
 - Reject Llama and Qwen configs when `rope_scaling` and `rope_parameters`
   imply different values for `rope_theta`. Ekroe also rejects interleaved
   RoPE, which earlier versions silently ignored.
+- Reject conflicting model classes, quantization settings and unexpected
+  tensors. Check attention weights against the declared class.
+  `Qwen3ForCausalLM` requires query and key normalization in every layer.
 
 ## 0.2.0 - 2026-12-30
 

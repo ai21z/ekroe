@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 use crate::config::Gpt2Config;
 use crate::math::{dot, dot_rows, linear, softmax_in_place};
 use crate::model::Model;
-use crate::tensors::{Tensor, columns, expect_shape, row, row_count, tensor};
+use crate::tensors::{Tensor, TensorChecks, columns, row, row_count, tensor};
 
 #[derive(Debug)]
 pub struct LayerCache {
@@ -282,23 +282,21 @@ pub fn check_config_matches(config: &Gpt2Config, wte: &Tensor, wpe: &Tensor) -> 
 
 fn validate_attention_layer_with_qkv(
     config: &Gpt2Config,
-    tensors: &HashMap<String, Tensor>,
+    checks: &mut TensorChecks<'_>,
     layer: usize,
     qkv_width: usize,
 ) -> Result<()> {
     let attn = format!("h.{layer}.attn");
-    expect_shape(
-        tensors,
+    checks.expect_shape(
         &format!("{attn}.c_attn.weight"),
         &[config.n_embd, qkv_width],
     )?;
-    expect_shape(tensors, &format!("{attn}.c_attn.bias"), &[qkv_width])?;
-    expect_shape(
-        tensors,
+    checks.expect_shape(&format!("{attn}.c_attn.bias"), &[qkv_width])?;
+    checks.expect_shape(
         &format!("{attn}.c_proj.weight"),
         &[config.n_embd, config.n_embd],
     )?;
-    expect_shape(tensors, &format!("{attn}.c_proj.bias"), &[config.n_embd])?;
+    checks.expect_shape(&format!("{attn}.c_proj.bias"), &[config.n_embd])?;
     Ok(())
 }
 
@@ -308,7 +306,7 @@ pub fn validate_attention_layer(
     layer: usize,
 ) -> Result<()> {
     let qkv_width = config.qkv_width()?;
-    validate_attention_layer_with_qkv(config, tensors, layer, qkv_width)
+    validate_attention_layer_with_qkv(config, &mut TensorChecks::new(tensors), layer, qkv_width)
 }
 
 pub fn validate_block_layer(
@@ -316,15 +314,19 @@ pub fn validate_block_layer(
     tensors: &HashMap<String, Tensor>,
     layer: usize,
 ) -> Result<()> {
+    check_block(config, &mut TensorChecks::new(tensors), layer)
+}
+
+fn check_block(config: &Gpt2Config, checks: &mut TensorChecks<'_>, layer: usize) -> Result<()> {
     let qkv_width = config.qkv_width()?;
     let prefix = format!("h.{layer}");
     let mlp = format!("{prefix}.mlp");
-    expect_shape(tensors, &format!("{prefix}.ln_1.weight"), &[config.n_embd])?;
-    expect_shape(tensors, &format!("{prefix}.ln_1.bias"), &[config.n_embd])?;
-    validate_attention_layer_with_qkv(config, tensors, layer, qkv_width)?;
-    expect_shape(tensors, &format!("{prefix}.ln_2.weight"), &[config.n_embd])?;
-    expect_shape(tensors, &format!("{prefix}.ln_2.bias"), &[config.n_embd])?;
-    let fc_weight = tensor(tensors, &format!("{mlp}.c_fc.weight"))?;
+    checks.expect_shape(&format!("{prefix}.ln_1.weight"), &[config.n_embd])?;
+    checks.expect_shape(&format!("{prefix}.ln_1.bias"), &[config.n_embd])?;
+    validate_attention_layer_with_qkv(config, checks, layer, qkv_width)?;
+    checks.expect_shape(&format!("{prefix}.ln_2.weight"), &[config.n_embd])?;
+    checks.expect_shape(&format!("{prefix}.ln_2.bias"), &[config.n_embd])?;
+    let fc_weight = checks.take(&format!("{mlp}.c_fc.weight"))?;
     let [fc_rows, fc_cols] = fc_weight.shape.as_slice() else {
         bail!("{mlp}.c_fc.weight must have shape [in, out]");
     };
@@ -347,13 +349,9 @@ pub fn validate_block_layer(
     {
         bail!("config n_inner is {expected} but {mlp}.c_fc.weight has output width {inner}");
     }
-    expect_shape(tensors, &format!("{mlp}.c_fc.bias"), &[inner])?;
-    expect_shape(
-        tensors,
-        &format!("{mlp}.c_proj.weight"),
-        &[inner, config.n_embd],
-    )?;
-    expect_shape(tensors, &format!("{mlp}.c_proj.bias"), &[config.n_embd])?;
+    checks.expect_shape(&format!("{mlp}.c_fc.bias"), &[inner])?;
+    checks.expect_shape(&format!("{mlp}.c_proj.weight"), &[inner, config.n_embd])?;
+    checks.expect_shape(&format!("{mlp}.c_proj.bias"), &[config.n_embd])?;
     Ok(())
 }
 
@@ -374,14 +372,33 @@ impl Gpt2Model {
         check_config_matches(&config, wte, wpe)?;
         let vocab_size = row_count(wte)?;
         let max_positions = row_count(wpe)?;
-        expect_shape(&tensors, "wte.weight", &[vocab_size, config.n_embd])?;
-        expect_shape(&tensors, "wpe.weight", &[max_positions, config.n_embd])?;
-        expect_shape(&tensors, "ln_f.weight", &[config.n_embd])?;
-        expect_shape(&tensors, "ln_f.bias", &[config.n_embd])?;
+        let mut checks = TensorChecks::new(&tensors);
+        checks.expect_shape("wte.weight", &[vocab_size, config.n_embd])?;
+        checks.expect_shape("wpe.weight", &[max_positions, config.n_embd])?;
+        checks.expect_shape("ln_f.weight", &[config.n_embd])?;
+        checks.expect_shape("ln_f.bias", &[config.n_embd])?;
         crate::tensors::check_layer_indices(&tensors, "h.", config.n_layer)?;
-        for layer in 0..config.n_layer {
-            validate_block_layer(&config, &tensors, layer)?;
+        if tensors.contains_key("lm_head.weight") {
+            checks.expect_shape("lm_head.weight", &[vocab_size, config.n_embd])?;
         }
+        for layer in 0..config.n_layer {
+            check_block(&config, &mut checks, layer)?;
+            let mask = format!("h.{layer}.attn.bias");
+            if tensors.contains_key(&mask) {
+                let bias = checks.expect_shape(&mask, &[1, 1, max_positions, max_positions])?;
+                for (i, row) in bias
+                    .values()?
+                    .chunks_exact(max_positions.max(1))
+                    .enumerate()
+                {
+                    if row[..=i].iter().any(|&v| v != 1.0) || row[i + 1..].iter().any(|&v| v != 0.0)
+                    {
+                        bail!("{mask} must be a causal mask");
+                    }
+                }
+            }
+        }
+        checks.finish()?;
         Ok(Self {
             config,
             tensors,
@@ -962,6 +979,41 @@ mod tests {
             .expect("missing layer tensors should fail")
             .to_string();
         assert!(error.contains("missing h.0.ln_1.weight"), "{error}");
+    }
+
+    #[test]
+    fn gpt2_checks_auxiliary_and_unexpected_tensors() {
+        let mut tensors = tiny_tensors();
+        let mask = (0..64)
+            .map(|i| if i % 8 <= i / 8 { 1.0 } else { 0.0 })
+            .collect();
+        tensors.insert("h.0.attn.bias".into(), tensor(vec![1, 1, 8, 8], mask));
+        add(&mut tensors, "lm_head.weight", vec![6, 4], 20);
+        let mut model = Gpt2Model::new(tiny_config(), tensors).unwrap();
+        assert_eq!(
+            model.logits(&[1, 2]).unwrap(),
+            tiny_model().logits(&[1, 2]).unwrap()
+        );
+
+        let mut tensors = tiny_tensors();
+        tensors.insert(
+            "h.0.attn.bias".into(),
+            tensor(vec![1, 1, 8, 8], vec![1.0; 64]),
+        );
+        let error = Gpt2Model::new(tiny_config(), tensors).err().unwrap();
+        assert!(error.to_string().contains("causal mask"), "{error}");
+
+        for name in [
+            "h.00.ln_1.weight",
+            "h.0.attn.bias",
+            "lm_head.weight",
+            "lm_head.bias",
+        ] {
+            let mut tensors = tiny_tensors();
+            add(&mut tensors, name, vec![4], 20);
+            let error = Gpt2Model::new(tiny_config(), tensors).err().unwrap();
+            assert!(error.to_string().contains(name), "{error}");
+        }
     }
 
     #[test]

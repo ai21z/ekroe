@@ -5,7 +5,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use crate::config::LlamaConfig;
 use crate::math::{dot, dot_rows, linear_transposed, silu, softmax_in_place};
 use crate::model::Model;
-use crate::tensors::{Tensor, columns, expect_shape, row, row_count, tensor};
+use crate::tensors::{Tensor, TensorChecks, columns, row, row_count, tensor};
 
 #[derive(Debug)]
 struct LlamaLayerCache {
@@ -215,7 +215,8 @@ pub struct LlamaModel {
 
 impl LlamaModel {
     pub fn new(config: LlamaConfig, tensors: HashMap<String, Tensor>) -> Result<Self> {
-        let embed = tensor(&tensors, "model.embed_tokens.weight")?;
+        let mut checks = TensorChecks::new(&tensors);
+        let embed = checks.take("model.embed_tokens.weight")?;
         let vocabulary = row_count(embed)?;
         if columns(embed)? != config.hidden_size {
             bail!(
@@ -241,13 +242,8 @@ impl LlamaModel {
             }
             None => !tensors.contains_key("lm_head.weight"),
         };
-        if let Some(lm_head) = tensors.get("lm_head.weight")
-            && (row_count(lm_head)? != vocabulary || columns(lm_head)? != config.hidden_size)
-        {
-            bail!(
-                "lm_head.weight must have shape [{vocabulary}, {}]",
-                config.hidden_size
-            );
+        if tensors.contains_key("lm_head.weight") {
+            checks.expect_shape("lm_head.weight", &[vocabulary, config.hidden_size])?;
         }
         let q_dim = config
             .num_attention_heads
@@ -259,38 +255,39 @@ impl LlamaModel {
             .context("num_key_value_heads * head_dim overflows usize")?;
         crate::tensors::check_layer_indices(&tensors, "model.layers.", config.num_hidden_layers)?;
         let qwen3 = config.model_type.as_deref() == Some("qwen3");
-        let check_bias = qwen3 || config.model_type.as_deref() == Some("llama");
+        let declared_qwen2 =
+            config.declared_architecture && config.model_type.as_deref() == Some("qwen2");
+        let attention_bias = match config.model_type.as_deref() {
+            Some("llama" | "qwen3") => config
+                .attention_bias
+                .or(config.declared_architecture.then_some(false)),
+            _ => None,
+        };
         let first_q_norm = tensors.contains_key("model.layers.0.self_attn.q_norm.weight");
         for layer in 0..config.num_hidden_layers {
             let prefix = format!("model.layers.{layer}");
             let attn = format!("{prefix}.self_attn");
-            expect_shape(
-                &tensors,
+            checks.expect_shape(
                 &format!("{prefix}.input_layernorm.weight"),
                 &[config.hidden_size],
             )?;
-            expect_shape(
-                &tensors,
+            checks.expect_shape(
                 &format!("{prefix}.post_attention_layernorm.weight"),
                 &[config.hidden_size],
             )?;
-            expect_shape(
-                &tensors,
+            checks.expect_shape(
                 &format!("{attn}.q_proj.weight"),
                 &[q_dim, config.hidden_size],
             )?;
-            expect_shape(
-                &tensors,
+            checks.expect_shape(
                 &format!("{attn}.k_proj.weight"),
                 &[kv_dim, config.hidden_size],
             )?;
-            expect_shape(
-                &tensors,
+            checks.expect_shape(
                 &format!("{attn}.v_proj.weight"),
                 &[kv_dim, config.hidden_size],
             )?;
-            expect_shape(
-                &tensors,
+            checks.expect_shape(
                 &format!("{attn}.o_proj.weight"),
                 &[config.hidden_size, q_dim],
             )?;
@@ -302,23 +299,19 @@ impl LlamaModel {
             ] {
                 let tensor_name = format!("{attn}.{name}");
                 let present = tensors.contains_key(&tensor_name);
-                if check_bias {
-                    match config.attention_bias {
-                        Some(true) if !present => {
-                            bail!(
-                                "config.json: attention_bias is true but {tensor_name} is missing"
-                            )
-                        }
-                        Some(false) if present => {
-                            bail!(
-                                "config.json: attention_bias is false but {tensor_name} is present"
-                            )
-                        }
-                        _ => {}
+                if declared_qwen2 {
+                    let required = name != "o_proj.bias";
+                    if present != required {
+                        bail!("Qwen2ForCausalLM requires biases on Q, K and V only: {tensor_name}");
                     }
+                } else if let Some(required) = attention_bias
+                    && present != required
+                {
+                    let state = if present { "present" } else { "missing" };
+                    bail!("config.json: attention_bias is {required} but {tensor_name} is {state}");
                 }
                 if present {
-                    expect_shape(&tensors, &tensor_name, &[dim])?;
+                    checks.expect_shape(&tensor_name, &[dim])?;
                 }
             }
             let q_norm = format!("{attn}.q_norm.weight");
@@ -327,36 +320,34 @@ impl LlamaModel {
             if normalized != tensors.contains_key(&k_norm) {
                 bail!("{attn}: q_norm.weight and k_norm.weight must be present together");
             }
+            if config.declared_architecture && normalized != qwen3 {
+                if qwen3 {
+                    bail!("Qwen3ForCausalLM requires {q_norm} and {k_norm}");
+                }
+                bail!("{q_norm} and {k_norm} are unsupported for the declared architecture");
+            }
             if qwen3 && normalized != first_q_norm {
                 bail!("{attn}: inconsistent query/key normalization across Qwen3 layers");
             }
             if normalized {
-                expect_shape(&tensors, &q_norm, &[config.head_dim])?;
-                expect_shape(&tensors, &k_norm, &[config.head_dim])?;
+                checks.expect_shape(&q_norm, &[config.head_dim])?;
+                checks.expect_shape(&k_norm, &[config.head_dim])?;
             }
-            for projection in ["gate_proj", "up_proj", "down_proj"] {
-                let bias = format!("{prefix}.mlp.{projection}.bias");
-                if tensors.contains_key(&bias) {
-                    bail!("unsupported MLP bias {bias}");
-                }
-            }
-            expect_shape(
-                &tensors,
+            checks.expect_shape(
                 &format!("{prefix}.mlp.gate_proj.weight"),
                 &[config.intermediate_size, config.hidden_size],
             )?;
-            expect_shape(
-                &tensors,
+            checks.expect_shape(
                 &format!("{prefix}.mlp.up_proj.weight"),
                 &[config.intermediate_size, config.hidden_size],
             )?;
-            expect_shape(
-                &tensors,
+            checks.expect_shape(
                 &format!("{prefix}.mlp.down_proj.weight"),
                 &[config.hidden_size, config.intermediate_size],
             )?;
         }
-        expect_shape(&tensors, "model.norm.weight", &[config.hidden_size])?;
+        checks.expect_shape("model.norm.weight", &[config.hidden_size])?;
+        checks.finish()?;
         let inv_freq = if config.num_hidden_layers == 0 {
             Vec::new()
         } else {
@@ -524,6 +515,7 @@ mod tests {
             tie_word_embeddings: None,
             attention_bias: None,
             model_type: None,
+            declared_architecture: false,
         }
     }
 
@@ -984,6 +976,7 @@ mod tests {
             tie_word_embeddings: None,
             attention_bias: None,
             model_type: None,
+            declared_architecture: false,
         };
         let error = LlamaModel::new(config, tiny_tensors(false))
             .err()
@@ -1019,6 +1012,7 @@ mod tests {
             tie_word_embeddings: None,
             attention_bias: None,
             model_type: None,
+            declared_architecture: false,
         };
         let mut tensors = HashMap::new();
         add(&mut tensors, "model.embed_tokens.weight", vec![6, 8], 1);
@@ -1027,6 +1021,66 @@ mod tests {
         assert!(model.inv_freq.is_empty());
         assert_eq!(model.logits(&[1, 2]).unwrap().len(), 6);
         assert_eq!(model.step(3).unwrap().len(), 6);
+    }
+
+    #[test]
+    fn declared_qwen3_requires_query_and_key_norms() {
+        let mut settings = serde_json::json!({
+            "architectures": ["Qwen3ForCausalLM"], "hidden_size": 8, "head_dim": 4,
+            "num_attention_heads": 4, "num_key_value_heads": 2, "num_hidden_layers": 2,
+            "intermediate_size": 16, "attention_bias": true
+        });
+        for explicit in [false, true] {
+            if explicit {
+                settings["model_type"] = serde_json::json!("qwen3");
+            }
+            let config = crate::config::parse_config(&settings.to_string()).unwrap();
+            crate::model::load_model(&config, tiny_tensors(true)).unwrap();
+            let mut tensors = tiny_tensors(true);
+            tensors.retain(|name, _| !name.ends_with("_norm.weight"));
+            let error = crate::model::load_model(&config, tensors).err().unwrap();
+            assert!(error.to_string().contains("q_norm"), "{error}");
+        }
+    }
+
+    #[test]
+    fn declared_llama_and_qwen2_check_attention_weights() {
+        let mut config = tiny_config();
+        config.declared_architecture = true;
+        config.model_type = Some("llama".into());
+        config.attention_bias = Some(true);
+        let error = LlamaModel::new(config.clone(), tiny_tensors(true))
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("q_norm"), "{error}");
+
+        config.model_type = Some("qwen2".into());
+        config.attention_bias = None;
+        let mut tensors = tiny_tensors(true);
+        tensors.retain(|name, _| !name.ends_with("_norm.weight"));
+        assert!(LlamaModel::new(config.clone(), tensors).is_err());
+        assert!(LlamaModel::new(config.clone(), tiny_tensors(false)).is_err());
+        let mut tensors = tiny_tensors(true);
+        tensors.retain(|name, _| !name.ends_with("o_proj.bias") && !name.ends_with("_norm.weight"));
+        LlamaModel::new(config, tensors).unwrap();
+    }
+
+    #[test]
+    fn dense_model_rejects_unexpected_tensors_and_invalid_tied_heads() {
+        let mut config = tiny_config();
+        config.tie_word_embeddings = Some(true);
+        for name in [
+            "lm_head.bias",
+            "model.norm.bias",
+            "model.layers.00.self_attn.q_proj.weight",
+            "model.layers.0.input_layernorm.bias",
+            "lm_head.weight",
+        ] {
+            let mut tensors = tiny_tensors(true);
+            add(&mut tensors, name, vec![8], 99);
+            let error = LlamaModel::new(config.clone(), tensors).err().unwrap();
+            assert!(error.to_string().contains(name), "{error}");
+        }
     }
 
     #[test]
