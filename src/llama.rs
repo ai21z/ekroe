@@ -366,12 +366,6 @@ impl LlamaModel {
         })
     }
 
-    fn reset_caches(&mut self) {
-        self.caches = (0..self.config.num_hidden_layers)
-            .map(|_| LlamaLayerCache::new(self.config.num_key_value_heads))
-            .collect();
-    }
-
     fn embedding_row(&self, token: usize) -> Result<Vec<f32>> {
         let embed = tensor(&self.tensors, "model.embed_tokens.weight")?;
         Ok(row(embed, token)
@@ -398,8 +392,13 @@ impl LlamaModel {
         dot_rows(&normalized, head)
     }
 
-    fn forward_rows(&mut self, mut rows: Vec<Vec<f32>>, positions: &[usize]) -> Result<Vec<f32>> {
-        let rotations: Vec<Vec<(f32, f32)>> = if self.caches.is_empty() {
+    fn forward_rows(
+        &self,
+        mut rows: Vec<Vec<f32>>,
+        positions: &[usize],
+        caches: &mut [LlamaLayerCache],
+    ) -> Result<Vec<f32>> {
+        let rotations: Vec<Vec<(f32, f32)>> = if caches.is_empty() {
             Vec::new()
         } else {
             positions
@@ -407,7 +406,7 @@ impl LlamaModel {
                 .map(|&position| rope_rotation(position, &self.inv_freq))
                 .collect()
         };
-        for (layer, cache) in self.caches.iter_mut().enumerate() {
+        for (layer, cache) in caches.iter_mut().enumerate() {
             rows = layer_forward(&rows, &rotations, layer, &self.config, &self.tensors, cache)?;
         }
         self.logits_from_rows(&rows)
@@ -449,13 +448,16 @@ impl Model for LlamaModel {
                 self.max_positions
             );
         }
-        self.reset_caches();
         let mut rows = Vec::with_capacity(ids.len());
         for &id in ids {
             rows.push(self.embedding_row(id)?);
         }
         let positions: Vec<usize> = (0..ids.len()).collect();
-        let logits = self.forward_rows(rows, &positions)?;
+        let mut caches: Vec<_> = (0..self.config.num_hidden_layers)
+            .map(|_| LlamaLayerCache::new(self.config.num_key_value_heads))
+            .collect();
+        let logits = self.forward_rows(rows, &positions, &mut caches)?;
+        self.caches = caches;
         self.next_position = Some(ids.len());
         Ok(logits)
     }
@@ -477,7 +479,10 @@ impl Model for LlamaModel {
             );
         }
         let rows = vec![self.embedding_row(token)?];
-        let logits = self.forward_rows(rows, &[position])?;
+        self.next_position = None;
+        let mut caches = std::mem::take(&mut self.caches);
+        let logits = self.forward_rows(rows, &[position], &mut caches)?;
+        self.caches = caches;
         self.next_position = Some(position + 1);
         Ok(logits)
     }
@@ -798,6 +803,32 @@ mod tests {
         let mut model = tiny_llama(false);
         let error = model.step(1).unwrap_err().to_string();
         assert!(error.contains("prior logits call"), "{error}");
+    }
+
+    #[test]
+    fn llama_failed_forward_requires_fresh_prefill() {
+        let mut model = tiny_llama(true);
+        let name = "model.layers.1.input_layernorm.weight";
+        let expected = tiny_llama(true).logits(&[1, 2, 3]).unwrap();
+        for during_step in [true, false] {
+            model.logits(&[1, 2]).unwrap();
+            let weight = model.tensors.remove(name).unwrap();
+            let result = if during_step {
+                model.step(3)
+            } else {
+                model.logits(&[1, 2])
+            };
+            assert_eq!(result.unwrap_err().to_string(), format!("missing {name}"));
+            model.tensors.insert(name.to_owned(), weight);
+
+            let error = model.step(3).unwrap_err();
+            assert!(error.to_string().contains("prior logits call"), "{error}");
+            assert!(model.caches.is_empty());
+
+            model.logits(&[1, 2]).unwrap();
+            assert!(model.step(model.vocab_size()).is_err());
+            assert_logits_close(&model.step(3).unwrap(), &expected, 1e-4);
+        }
     }
 
     #[test]

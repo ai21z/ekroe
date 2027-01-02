@@ -442,14 +442,15 @@ impl Model for Gpt2Model {
         let wpe = tensor(&self.tensors, "wpe.weight")?;
         let lnf_weight = tensor(&self.tensors, "ln_f.weight")?;
         let lnf_bias = tensor(&self.tensors, "ln_f.bias")?;
-        self.caches = (0..self.config.n_layer)
+        let mut rows = embedding_rows(ids, wte, wpe)?;
+        let mut caches = (0..self.config.n_layer)
             .map(|_| LayerCache::new(self.config.n_head))
             .collect::<Result<Vec<_>>>()?;
-        let mut rows = embedding_rows(ids, wte, wpe)?;
-        for (layer, cache) in self.caches.iter_mut().enumerate() {
+        for (layer, cache) in caches.iter_mut().enumerate() {
             rows = block_layer(&rows, &self.tensors, layer, &self.config, cache)?;
         }
         let logits = token_logits(&rows, wte, lnf_weight, lnf_bias)?;
+        self.caches = caches;
         self.next_position = Some(ids.len());
         Ok(logits)
     }
@@ -475,10 +476,13 @@ impl Model for Gpt2Model {
         let lnf_weight = tensor(&self.tensors, "ln_f.weight")?;
         let lnf_bias = tensor(&self.tensors, "ln_f.bias")?;
         let mut row = embed_row(token, position, wte, wpe)?;
-        for (layer, cache) in self.caches.iter_mut().enumerate() {
+        self.next_position = None;
+        let mut caches = std::mem::take(&mut self.caches);
+        for (layer, cache) in caches.iter_mut().enumerate() {
             row = block_row(row, &self.tensors, layer, &self.config, cache)?;
         }
         let logits = row_logits(&row, wte, lnf_weight, lnf_bias)?;
+        self.caches = caches;
         self.next_position = Some(position + 1);
         Ok(logits)
     }
@@ -931,6 +935,32 @@ mod tests {
         let mut model = tiny_model();
         let error = model.step(1).unwrap_err().to_string();
         assert!(error.contains("prior logits call"), "{error}");
+    }
+
+    #[test]
+    fn gpt2_failed_forward_requires_fresh_prefill() {
+        let mut model = tiny_model();
+        let name = "h.1.ln_1.weight";
+        let expected = tiny_model().logits(&[1, 2, 3]).unwrap();
+        for during_step in [true, false] {
+            model.logits(&[1, 2]).unwrap();
+            let weight = model.tensors.remove(name).unwrap();
+            let result = if during_step {
+                model.step(3)
+            } else {
+                model.logits(&[1, 2])
+            };
+            assert_eq!(result.unwrap_err().to_string(), format!("missing {name}"));
+            model.tensors.insert(name.to_owned(), weight);
+
+            let error = model.step(3).unwrap_err();
+            assert!(error.to_string().contains("prior logits call"), "{error}");
+            assert!(model.caches.is_empty());
+
+            model.logits(&[1, 2]).unwrap();
+            assert!(model.step(model.vocab_size()).is_err());
+            assert_logits_close(&model.step(3).unwrap(), &expected, 1e-5);
+        }
     }
 
     #[test]

@@ -138,10 +138,15 @@ With grouped-query attention (GQA), query head `head` uses KV head
 [Qwen3 sample](../sample/llama/config.json), query heads 0 and 1 share
 KV head 0, and heads 2 and 3 share KV head 1.
 
-Once the prompt has filled the caches, `Model::step` processes one new
-token. The cache length gives its position. Each step scores the full
-vocabulary. The generation loop stops as soon as it picks the last
-requested token.
+After the prompt, `Model::step` processes one token at a time. It checks
+the token ID and position before changing the cache. If either check
+fails, the previous prefix stays valid.
+
+A forward pass can fail after one layer has appended a row and before
+the next layer has processed it. Ekroe discards the partial cache and
+requires a fresh `Model::logits` call before another step. It saves the
+cache and advances the position only after scoring the full vocabulary.
+Generation stops as soon as it picks the last requested token.
 
 ### Decoding choices
 
