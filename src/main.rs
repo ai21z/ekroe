@@ -282,6 +282,11 @@ fn generate_text(
     engine.generate_text(prompt, &tokens, literal_specials, read_randoms)
 }
 
+fn median(mut samples: [f64; 6]) -> f64 {
+    samples.sort_by(f64::total_cmp);
+    (samples[2] + samples[3]) / 2.0
+}
+
 fn bench(model_path: &str, config_path: &str, ids_path: &str, steps: &str) -> Result<String> {
     let steps = steps
         .parse::<usize>()
@@ -299,13 +304,21 @@ fn bench(model_path: &str, config_path: &str, ids_path: &str, steps: &str) -> Re
         .context("prompt and benchmark steps exceed the model's position limit")?;
     model.validate_cache(positions)?;
 
-    let mut samples = [0.0; 6];
+    let mut prefill_ms = [0.0; 6];
+    let mut decode_rates = [0.0; 6];
     let mut first_prompt_ms = 0.0;
-    for trial in 0..=samples.len() {
+    for trial in 0..=prefill_ms.len() {
+        model.reset();
         let start = Instant::now();
         let mut logits = model.logits(&ids)?;
+        let prompt_ms = start.elapsed().as_secs_f64() * 1000.0;
+        if prompt_ms == 0.0 {
+            bail!("prefill was shorter than the timer resolution, use a longer prompt");
+        }
         if trial == 0 {
-            first_prompt_ms = start.elapsed().as_secs_f64() * 1000.0;
+            first_prompt_ms = prompt_ms;
+        } else {
+            prefill_ms[trial - 1] = prompt_ms;
         }
         let start = Instant::now();
         for _ in 0..steps {
@@ -317,20 +330,21 @@ fn bench(model_path: &str, config_path: &str, ids_path: &str, steps: &str) -> Re
             if seconds == 0.0 {
                 bail!("benchmark was shorter than the timer resolution, increase steps");
             }
-            samples[trial - 1] = steps as f64 / seconds;
+            decode_rates[trial - 1] = steps as f64 / seconds;
         }
     }
-    let mut sorted = samples;
-    sorted.sort_by(f64::total_cmp);
     let (threads, packed) = math::projection_stats();
     Ok(serde_json::json!({
+        "prompt_tokens": ids.len(),
         "steps": steps,
         "threads": threads,
         "packed_bf16": packed,
         "load_ms": load_ms,
         "first_prompt_ms": first_prompt_ms,
-        "tokens_per_second": samples,
-        "median_tokens_per_second": (sorted[2] + sorted[3]) / 2.0,
+        "prefill_ms": prefill_ms,
+        "median_prefill_ms": median(prefill_ms),
+        "tokens_per_second": decode_rates,
+        "median_tokens_per_second": median(decode_rates),
     })
     .to_string())
 }

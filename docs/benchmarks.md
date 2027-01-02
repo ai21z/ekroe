@@ -31,7 +31,7 @@ the same IDs at each length.
 
 `bench` loads the checkpoint once, runs one warm-up and reports the
 median of six timed trials. Before each trial, Ekroe resets the cache
-and processes the prompt. The timer covers token selection and the
+and processes the prompt. The decode timer covers token selection and the
 calculation of the next logits at each step. The first prompt includes
 worker setup and any packing. The CLI reports file loading separately.
 
@@ -134,6 +134,53 @@ It's too small to trigger packing.
 ```sh
 cargo run --release -- bench sample/llama/model.safetensors sample/llama/config.json sample/llama/ids.json 4
 ```
+
+## Measure prefill
+
+Prefill is the time Ekroe spends reading the prompt IDs and computing
+scores for the first prediction. `bench` reports the first pass separately
+in `first_prompt_ms`. The six warm passes reuse the weights and start with
+an empty KV cache. They exclude loading, tokenization, cleanup of the
+previous cache and decoding. See [Benchmark settings](configuration.md#benchmark-settings)
+for the JSON fields.
+
+To compare prompt lengths, build with `cargo build --release --locked`.
+Use Python 3.11 or later and the [pinned Qwen3 checkpoint](#hardware-and-method)
+with `config.json`, `model.safetensors` and `tokenizer.json`. Set the model
+path for your machine and choose a new output file.
+
+**PowerShell**
+
+```powershell
+$model = 'C:\models\Qwen3-0.6B'
+python -B docs/experiments/bench_prefill.py --exe ./target/release/ekroe.exe --model "$model" --output "$HOME/prefill.jsonl"
+```
+
+**Linux**
+
+```sh
+model="$HOME/models/Qwen3-0.6B"
+python3 -B docs/experiments/bench_prefill.py --exe ./target/release/ekroe --model "$model" --output "$HOME/prefill.jsonl"
+```
+
+The [script](experiments/bench_prefill.py) checks the model files before
+timing, so the OS may have cached them. It takes the first 4, 32, 128,
+512 and 1,024 IDs from a [fixed prompt](experiments/prefill-ids.json)
+based on Ekroe's architecture guide. Each length runs in two fresh
+processes with four threads requested and 32 greedy decode steps.
+The script alternates which packing setting runs first at each length.
+
+Each of the ten JSON lines records one `bench` process. Check `threads`
+and `packed_bf16` before comparing results. On supported CPUs the packing
+switch also changes how workers wait for jobs.
+
+- `prefill_tokens_per_second` is `1000 * prompt_tokens / median_prefill_ms`.
+- `process_cpu_ms` sums CPU time across threads for the whole process,
+  including loading, warm-up and all six trials. `peak_kib` is the peak
+  working set on Windows or maximum resident set size on Linux.
+- Separate `logits` and `generate` runs check that both settings agree on
+  all 151,936 prompt scores and 33 greedy IDs. The first ID comes from
+  prefill and the next 32 cover the incremental steps.
 
 ## Earlier results before AVX-512 packing
 

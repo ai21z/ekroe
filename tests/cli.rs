@@ -660,7 +660,7 @@ fn inspection_commands_reject_wrong_width_input_rows() {
 }
 
 #[test]
-fn bench_reports_six_decode_trials_and_median() {
+fn bench_reports_six_prefill_and_decode_trials() {
     let output = run(&[
         "bench",
         &sample("llama/model.safetensors"),
@@ -670,17 +670,21 @@ fn bench_reports_six_decode_trials_and_median() {
     ]);
     assert!(output.status.success(), "{}", stderr(&output));
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["prompt_tokens"], 3);
     assert_eq!(report["steps"], 4);
     assert_eq!(report["threads"], 1);
     assert_eq!(report["packed_bf16"], false);
-    let mut rates: Vec<f64> = serde_json::from_value(report["tokens_per_second"].clone()).unwrap();
-    assert_eq!(rates.len(), 6);
-    assert!(rates.iter().all(|&v| v.is_finite() && v > 0.0));
-    rates.sort_by(f64::total_cmp);
-    assert_eq!(
-        report["median_tokens_per_second"],
-        (rates[2] + rates[3]) / 2.0
-    );
+    assert!(report["first_prompt_ms"].as_f64().unwrap() > 0.0);
+    for field in ["prefill_ms", "tokens_per_second"] {
+        let mut samples: Vec<f64> = serde_json::from_value(report[field].clone()).unwrap();
+        assert_eq!(samples.len(), 6);
+        assert!(samples.iter().all(|&v| v.is_finite() && v > 0.0));
+        samples.sort_by(f64::total_cmp);
+        assert_eq!(
+            report[format!("median_{field}")],
+            (samples[2] + samples[3]) / 2.0
+        );
+    }
 }
 
 #[test]

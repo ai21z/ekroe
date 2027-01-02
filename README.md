@@ -89,7 +89,7 @@ to run `generate` with token IDs.
 | `generate-text` | New text as a JSON string | Qwen and GPT-2 |
 | `generate` | New token IDs | All supported models |
 | `run` | One JSON reply per request | IDs for all supported models, text for Qwen and GPT-2 |
-| `bench` | Generation speed in tokens per second | All supported models |
+| `bench` | [Prompt processing time and decode speed](docs/benchmarks.md#measure-prefill) | All supported models |
 | `logits` | One next-token score per vocabulary entry | All supported models |
 | `inspect` | Tensor names, types, shapes and first values | Any supported safetensors file |
 | `embed` | Token and position embeddings added together | GPT-2 |

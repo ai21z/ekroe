@@ -6,6 +6,12 @@ which parts of the CLI are public.
 
 ## Unreleased
 
+### Added
+
+- `bench` reports the prompt length, six warm prefill times and their
+  median. [Compare prefill and decode](docs/benchmarks.md#measure-prefill)
+  on the same prompts with BF16 packing off and on.
+
 ### Fixed
 
 - Reject `is_causal` values other than `true` in `config.json`. Earlier

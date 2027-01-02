@@ -34,7 +34,7 @@ IDs as a JSON array in `ids.json` and run [`generate`](../README.md#quick-start)
 | `block` | `<model.safetensors> <config.json> <layer> <input.json>` | one transformer block's output for the given rows |
 | `logits` | `<model.safetensors> <config.json> <ids.json>` | next-token logits for the last position |
 | `generate` | `<model.safetensors> <config.json> <ids.json> <tokens.json>` | generated token IDs |
-| `bench` | `<model.safetensors> <config.json> <ids.json> <steps>` | loading and first-prompt times, six decode rates and their median |
+| `bench` | `<model.safetensors> <config.json> <ids.json> <steps>` | load time, first-prompt time, six warm prefill times and decode rates, and their medians |
 
 Run `ekroe --help` to list the commands and `ekroe --version` to identify
 the build. The short forms are `-h` and `-V`. Only `embed`, `attn` and
@@ -165,18 +165,24 @@ rules, padding and truncation.
 
 ## Benchmark settings
 
-`bench` runs one warm-up and six timed trials using greedy decoding.
-Ekroe processes the same prompt before starting the timer for each
-trial. Choose a positive step count that fits in the model's context
-window along with the prompt. See [CPU benchmarks](benchmarks.md) for
-examples.
+`bench` loads the model once and processes the same prompt seven times.
+`prompt_tokens` is the number of input IDs. `load_ms` covers the config
+and weights. `first_prompt_ms` measures the first prefill, including
+worker setup and any BF16 packing.
+
+The next six trials each start with an empty KV cache. `prefill_ms` gives
+the time from prompt IDs to final logits in trial order. The matching
+`tokens_per_second` entries measure greedy decoding after each prefill.
+`median_prefill_ms` and `median_tokens_per_second` exclude the warm-up.
+Choose a positive step count that fits in the context window along with
+the prompt. See [Measure prefill](benchmarks.md#measure-prefill).
 
 Two optional environment variables control large BF16 projections for
 `logits`, `generate`, `generate-text`, `run` and `bench`.
 
 - `EKROE_PACK_BF16=1` enables lossless packing on x86-64 CPUs with
-  AVX-512F and AVX-512DQ. The first prompt takes longer and uses more RAM.
-  Leave it off for short requests. On other CPUs, Ekroe skips packing.
+  AVX-512F and AVX-512DQ. Packing uses more RAM and adds setup time to
+  the first prompt. On other CPUs, Ekroe skips packing.
 - `EKROE_THREADS` sets the maximum number of threads from 1 through 8,
   including the calling thread. The default is two threads, or four with
   packing enabled on a supported CPU. Ekroe also limits the thread count
