@@ -95,6 +95,9 @@ fn layer_norm(row: &[f32], weight: &Tensor, bias: &Tensor) -> Result<Vec<f32>> {
     let mean = row.iter().sum::<f32>() / n as f32;
     let variance = row.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / n as f32;
     let denom = (variance + 0.00001).sqrt();
+    if !denom.is_finite() || denom <= 0.0 {
+        bail!("LayerNorm denominator must be finite and positive, got {denom}");
+    }
     Ok(row
         .iter()
         .zip(weight_values)
@@ -173,7 +176,10 @@ pub fn block_layer(
     let mlp_proj_bias = tensor(tensors, &format!("{mlp_prefix}.c_proj.bias"))?;
     let normalized_1 = rows
         .iter()
-        .map(|row| layer_norm(row, ln1_weight, ln1_bias))
+        .enumerate()
+        .map(|(i, row)| {
+            layer_norm(row, ln1_weight, ln1_bias).with_context(|| format!("{prefix}.ln_1 row {i}"))
+        })
         .collect::<Result<Vec<_>>>()?;
     let attended = attention(
         &normalized_1,
@@ -187,7 +193,10 @@ pub fn block_layer(
     let hidden = residual_add(rows, attended)?;
     let normalized_2 = hidden
         .iter()
-        .map(|row| layer_norm(row, ln2_weight, ln2_bias))
+        .enumerate()
+        .map(|(i, row)| {
+            layer_norm(row, ln2_weight, ln2_bias).with_context(|| format!("{prefix}.ln_2 row {i}"))
+        })
         .collect::<Result<Vec<_>>>()?;
     let projected = mlp(
         &normalized_2,
@@ -536,6 +545,21 @@ mod tests {
             layer_norm(&[5.0, 5.0], &weight, &bias).unwrap(),
             vec![3.0, 4.0]
         );
+    }
+
+    #[test]
+    fn layer_norm_rejects_overflow_before_division() {
+        let weight = tensor(vec![4], vec![1.0; 4]);
+        let bias = tensor(vec![4], vec![0.0; 4]);
+        let normalize = |x: f32| layer_norm(&[x, -x, x, -x], &weight, &bias);
+        assert_eq!(normalize(1e12).unwrap(), [1.0, -1.0, 1.0, -1.0]);
+        for x in [1e19, 1e20] {
+            let error = normalize(x).unwrap_err();
+            assert!(
+                error.to_string().contains("LayerNorm denominator"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

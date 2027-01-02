@@ -46,6 +46,11 @@ arrives. For non-finite inputs or outputs, the layer commands report the
 row and column. The `inspect` command labels non-finite values in the
 checkpoint so the result stays valid JSON.
 
+Ekroe stops the request if a LayerNorm or RMSNorm denominator is zero
+or non-finite. This can happen even with finite inputs if a square or
+the sum of squares overflows. With `run`, the next request starts with
+an empty cache.
+
 ## Calling Ekroe from an app
 
 Pass the arguments as a list so the shell never interprets the prompt.

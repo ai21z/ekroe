@@ -461,6 +461,7 @@ mod tests {
     #[test]
     fn silu_matches_reference_values() {
         assert_eq!(silu(0.0), 0.0);
+        assert!(silu(-100.0).abs() < f32::MIN_POSITIVE);
         assert!((silu(1.0) - 0.7310586).abs() < 1e-5);
         assert!((silu(-1.0) + 0.2689414).abs() < 1e-5);
         assert!((silu(2.0) - 1.7615942).abs() < 1e-5);

@@ -614,8 +614,13 @@ fn inspection_commands_reject_non_finite_inputs_and_outputs() {
             "{command} stderr: {}",
             stderr(&output)
         );
+        let expected = if command == "block" {
+            "h.0.ln_1 row 0: LayerNorm denominator"
+        } else {
+            "row 0 column 0 is not finite"
+        };
         assert!(
-            stderr(&output).contains("row 0 column 0 is not finite"),
+            stderr(&output).contains(expected),
             "{command} stderr: {}",
             stderr(&output)
         );

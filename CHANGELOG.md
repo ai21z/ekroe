@@ -21,6 +21,9 @@ which parts of the CLI are public.
 - Reject generation and benchmark requests that exceed the platform's
   buffer size limits. Previously, generation could wait for random numbers
   on stdin even when the requested buffers were too large.
+- Report an error if the LayerNorm or RMSNorm denominator overflows.
+  Large finite inputs could previously turn all scores into zeros and
+  make Ekroe pick token 0.
 
 ## 0.2.0 - 2026-12-30
 

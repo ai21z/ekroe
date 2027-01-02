@@ -32,6 +32,9 @@ fn rms_norm_in_place(values: &mut [f32], weight: &[f32], eps: f32) -> Result<()>
     }
     let mean_square = values.iter().map(|x| x * x).sum::<f32>() / values.len() as f32;
     let denom = (mean_square + eps).sqrt();
+    if !denom.is_finite() || denom <= 0.0 {
+        bail!("RMSNorm denominator must be finite and positive, got {denom}");
+    }
     for (value, &weight) in values.iter_mut().zip(weight) {
         *value = *value / denom * weight;
     }
@@ -699,6 +702,19 @@ mod tests {
         let denom = 2.0f32.sqrt();
         assert!((out[0] - 2.0 / denom).abs() < 1e-6);
         assert!((out[1] - 4.0 / denom).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rms_norm_rejects_overflow_before_division() {
+        let weights = [1.0; 4];
+        let normal = rms_norm(&[1e12, -1e12, 1e12, -1e12], &weights, 1e-6).unwrap();
+        assert_eq!(normal, [1.0, -1.0, 1.0, -1.0]);
+        for x in [1e19, 1e20] {
+            let mut row = [x, -x, x, -x];
+            let error = rms_norm_in_place(&mut row, &weights, 1e-6).unwrap_err();
+            assert!(error.to_string().contains("RMSNorm denominator"), "{error}");
+            assert_eq!(row, [x, -x, x, -x]);
+        }
     }
 
     #[test]
