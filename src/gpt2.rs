@@ -419,6 +419,15 @@ impl Model for Gpt2Model {
         self.max_positions
     }
 
+    fn validate_cache(&self, positions: usize) -> Result<()> {
+        crate::model::validate_cache_size(
+            positions,
+            self.config.n_layer,
+            self.config.n_head,
+            self.config.n_embd / self.config.n_head,
+        )
+    }
+
     fn reset(&mut self) {
         self.next_position = None;
         self.caches.clear();

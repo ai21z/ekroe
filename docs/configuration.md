@@ -200,6 +200,14 @@ To repeat a run, use the same model, prompt, settings and random numbers.
 
 For a positive `count`, the prompt length plus `count - 1` must fit within
 the model's position limit. The final token needs no further forward pass.
+`bench` runs a forward pass for every step, so it needs the prompt length
+plus `steps` positions.
+
+Even when the model declares no position limit, Ekroe checks the sizes of
+the output, sampling and key-value cache buffers before inference.
+`generate` and `generate-text` reject impossible sizes before reading
+random numbers from stdin. Passing these checks doesn't guarantee enough
+free memory.
 
 ## How Ekroe selects a model
 

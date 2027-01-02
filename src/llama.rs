@@ -423,6 +423,15 @@ impl Model for LlamaModel {
         self.max_positions
     }
 
+    fn validate_cache(&self, positions: usize) -> Result<()> {
+        crate::model::validate_cache_size(
+            positions,
+            self.config.num_hidden_layers,
+            self.config.num_key_value_heads,
+            self.config.head_dim,
+        )
+    }
+
     fn reset(&mut self) {
         self.next_position = None;
         self.caches.clear();

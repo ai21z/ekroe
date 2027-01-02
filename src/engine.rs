@@ -55,6 +55,9 @@ impl Engine {
         if tokens.count > limit {
             bail!("decoded text exceeds {limit} bytes");
         }
+        if std::alloc::Layout::array::<u8>(tokens.count).is_err() {
+            bail!("generation request is too large");
+        }
         let expected = match &self.config {
             ModelConfig::Gpt2(_) => Profile::Gpt2,
             ModelConfig::Llama(c) if c.model_type.as_deref() == Some("llama") => {
@@ -94,7 +97,7 @@ fn sampling_inputs(
     tokens: &Tokens,
     randoms: impl FnOnce(usize) -> Result<Vec<f64>>,
 ) -> Result<Vec<f64>> {
-    if tokens.temperature.is_none() {
+    if tokens.temperature.is_none() || tokens.count == 0 {
         return Ok(Vec::new());
     }
     validate_generation(model, ids, tokens)?;
@@ -115,6 +118,49 @@ mod tests {
 
     fn no_randoms(_: usize) -> Result<Vec<f64>> {
         panic!("greedy or invalid requests must not read randoms")
+    }
+
+    #[test]
+    fn missing_position_limit_still_rejects_impossible_requests_before_sampling() {
+        let mut engine = sample("sample/llama");
+        let ModelConfig::Llama(config) = &mut engine.config else {
+            unreachable!();
+        };
+        config.max_position_embeddings = None;
+        let bytes_per_position = 2
+            * config.num_hidden_layers
+            * config.num_key_value_heads
+            * config.head_dim
+            * size_of::<f32>();
+        let max_positions = usize::MAX / bytes_per_position;
+        let mut tokens = parse_tokens(r#"{"count":0,"temperature":1}"#).unwrap();
+        assert!(
+            engine
+                .generate_ids(&[1], &tokens, no_randoms)
+                .unwrap()
+                .is_empty()
+        );
+
+        tokens.count = max_positions;
+        validate_generation(engine.model.as_deref().unwrap(), &[1], &tokens).unwrap();
+        for (count, expected) in [
+            (max_positions + 1, "KV cache is too large"),
+            (
+                isize::MAX as usize / size_of::<f64>() + 1,
+                "generation request is too large",
+            ),
+            (usize::MAX, "generation request is too large"),
+        ] {
+            tokens.count = count;
+            let error = engine.generate_ids(&[1], &tokens, no_randoms).unwrap_err();
+            assert_eq!(error.to_string(), expected);
+        }
+
+        tokens.count = 1;
+        let ids = engine
+            .generate_ids(&[1], &tokens, |_| Ok(vec![0.1]))
+            .unwrap();
+        assert_eq!(ids, [4]);
     }
 
     #[test]

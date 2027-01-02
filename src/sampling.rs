@@ -70,7 +70,11 @@ pub fn read_randoms(count: usize) -> Result<Vec<f64>> {
             .next()
             .with_context(|| format!("stdin: missing random number {}", index + 1))?
             .context("reading stdin")?;
-        randoms.push(parse_random(index, &line)?);
+        let draw = parse_random(index, &line)?;
+        randoms
+            .try_reserve(1)
+            .context("cannot allocate sampling draws")?;
+        randoms.push(draw);
     }
     Ok(randoms)
 }

@@ -18,6 +18,9 @@ which parts of the CLI are public.
 - Reject conflicting model classes, quantization settings and unexpected
   tensors. Check attention weights against the declared class.
   `Qwen3ForCausalLM` requires query and key normalization in every layer.
+- Reject generation and benchmark requests that exceed the platform's
+  buffer size limits. Previously, generation could wait for random numbers
+  on stdin even when the requested buffers were too large.
 
 ## 0.2.0 - 2026-12-30
 

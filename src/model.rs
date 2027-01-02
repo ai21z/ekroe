@@ -1,3 +1,4 @@
+use std::alloc::Layout;
 use std::collections::HashMap;
 
 use anyhow::{Context, Result, bail};
@@ -11,6 +12,7 @@ use crate::tensors::Tensor;
 pub trait Model {
     fn vocab_size(&self) -> usize;
     fn max_positions(&self) -> usize;
+    fn validate_cache(&self, positions: usize) -> Result<()>;
     fn reset(&mut self);
     fn logits(&mut self, ids: &[usize]) -> Result<Vec<f32>>;
     fn step(&mut self, token: usize) -> Result<Vec<f32>>;
@@ -24,6 +26,29 @@ pub fn load_model(
         ModelConfig::Gpt2(config) => Ok(Box::new(Gpt2Model::new(config.clone(), tensors)?)),
         ModelConfig::Llama(config) => Ok(Box::new(LlamaModel::new(config.clone(), tensors)?)),
     }
+}
+
+pub fn validate_cache_size(
+    positions: usize,
+    layers: usize,
+    heads: usize,
+    head_dim: usize,
+) -> Result<()> {
+    if layers == 0 {
+        return Ok(());
+    }
+    let elements = positions
+        .checked_mul(head_dim)
+        .context("KV cache is too large")?;
+    let head = Layout::array::<f32>(elements)
+        .ok()
+        .context("KV cache is too large")?;
+    head.size()
+        .checked_mul(heads)
+        .and_then(|bytes| bytes.checked_mul(layers))
+        .and_then(|bytes| bytes.checked_mul(2))
+        .context("KV cache is too large")?;
+    Ok(())
 }
 
 pub fn validate_generation(model: &dyn Model, ids: &[usize], tokens: &Tokens) -> Result<()> {
@@ -53,7 +78,10 @@ pub fn validate_generation(model: &dyn Model, ids: &[usize], tokens: &Tokens) ->
             model.max_positions()
         );
     }
-    Ok(())
+    if tokens.temperature.is_some() && Layout::array::<f64>(tokens.count).is_err() {
+        bail!("generation request is too large");
+    }
+    model.validate_cache(needed_positions)
 }
 
 pub fn generate(
@@ -63,8 +91,18 @@ pub fn generate(
     randoms: &[f64],
     output_vocab: usize,
 ) -> Result<Vec<usize>> {
-    let mut generated = Vec::with_capacity(tokens.count.min(1024));
+    if Layout::array::<usize>(tokens.count).is_err() {
+        model.reset();
+        bail!("generation request is too large");
+    }
+    let mut generated = Vec::new();
     generate_into(model, ids, tokens, randoms, output_vocab, |_, id| {
+        if generated.len() == generated.capacity() {
+            let remaining = tokens.count - generated.len();
+            generated
+                .try_reserve(remaining.min(1024))
+                .context("cannot allocate generated IDs")?;
+        }
         generated.push(id);
         Ok(())
     })?;
@@ -152,6 +190,10 @@ mod tests {
 
         fn max_positions(&self) -> usize {
             8
+        }
+
+        fn validate_cache(&self, _: usize) -> Result<()> {
+            Ok(())
         }
 
         fn logits(&mut self, ids: &[usize]) -> Result<Vec<f32>> {
@@ -248,10 +290,13 @@ mod tests {
             temperature: None,
             top_p: 1.0,
         };
-        let error = generate(&mut model, &[0, 1], &tokens, &[], 3)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("generation request is too large"), "{error}");
+        let error = validate_generation(&model, &[0, 1], &tokens).unwrap_err();
+        assert_eq!(error.to_string(), "generation request is too large");
+
+        model.logits(&[0]).unwrap();
+        let error = generate(&mut model, &[0], &tokens, &[], 3).unwrap_err();
+        assert_eq!(error.to_string(), "generation request is too large");
+        assert!(model.step(1).is_err());
         assert!(model.positions_seen.is_empty());
     }
 

@@ -292,9 +292,12 @@ fn bench(model_path: &str, config_path: &str, ids_path: &str, steps: &str) -> Re
     let start = Instant::now();
     let mut model = load_model(&read_config(config_path)?, load_tensors(model_path)?)?;
     let load_ms = start.elapsed().as_secs_f64() * 1000.0;
-    if steps > model.max_positions().saturating_sub(ids.len()) {
-        bail!("prompt and benchmark steps exceed the model's position limit");
-    }
+    let positions = ids
+        .len()
+        .checked_add(steps)
+        .filter(|&n| n <= model.max_positions())
+        .context("prompt and benchmark steps exceed the model's position limit")?;
+    model.validate_cache(positions)?;
 
     let mut samples = [0.0; 6];
     let mut first_prompt_ms = 0.0;
